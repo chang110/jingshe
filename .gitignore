@@ -25,3 +25,7 @@ native/install/
 
 # Local config with machine-specific paths
 jingshe_config.local.json
+# Local run artifacts
+.tmp-run/
+.state/
+.tmp-ir/

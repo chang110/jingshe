@@ -8,11 +8,16 @@ import threading
 from ..config import ModelConfig, ServiceConfig
 from .base import Backend, LoadedModel, ModelLoadError, ModelNotFoundError
 from .mock import MockBackend
+from .native import NativeBackend
 from .openvino import OpenVinoBackend
 
 log = logging.getLogger(__name__)
 
-_BACKENDS: dict[str, type[Backend]] = {"openvino": OpenVinoBackend, "mock": MockBackend}
+_BACKENDS: dict[str, type[Backend]] = {
+    "native": NativeBackend,
+    "openvino": OpenVinoBackend,
+    "mock": MockBackend,
+}
 
 
 class Engine:

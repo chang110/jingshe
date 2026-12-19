@@ -14,7 +14,7 @@ class ModelConfig(BaseModel):
 
     model: str = Field(description="Path to the model package (OpenVINO IR dir, .onnx, or export).")
     alias: str | None = Field(default=None, description="Name exposed through the OpenAI API; defaults to the file stem.")
-    backend: Literal["openvino", "mock"] = "openvino"
+    backend: Literal["native", "openvino", "mock"] = "native"
     device: str = Field(default="NPU", description="OpenVINO device: NPU, GPU, CPU, AUTO, or MULTI:{...}.")
     precision: Literal["fp16", "fp32", "int8", "int4"] = "fp16"
     max_context: int = Field(default=4096, alias="max-context", ge=1, le=1_000_000)
