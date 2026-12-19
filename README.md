@@ -26,7 +26,8 @@ src/jingshe/
   engine/
     base.py              # Backend / LoadedModel 契约、GenerationParams、异常
     registry.py          # Engine：别名解析、懒加载、健康状态
-    openvino.py          # OpenVINO 后端（设备探测 + 模型编译）
+    native.py            # 原生 C++ 内核后端（jingshe_kernel，OpenVINO 生成）
+    openvino.py          # Python OpenVINO 后端（设备探测 + 模型编译，生成未实现）
     mock.py              # mock 后端（确定性输出，无需 NPU）
   server/
     app.py               # FastAPI 应用与路由
@@ -34,9 +35,10 @@ src/jingshe/
 native/
   CMakeLists.txt
   include/jingshe/backend.h   # 内核侧契约，与 Python 层一一对应
-  src/mock_backend.cpp        # 已实现并编译通过
-  src/openvino_backend.cpp    # 草稿，未编译验证
-tests/                         # pytest：配置、引擎、HTTP API
+  src/bindings.cpp            # pybind11 绑定，产出 jingshe_kernel 扩展模块
+  src/mock_backend.cpp        # mock 内核后端
+  src/openvino_backend.cpp    # OpenVINO 自回归生成内核（CPU / NPU）
+tests/                         # pytest：配置、引擎、内核绑定、HTTP API
 jingshe_config.example.json    # 配置模板
 ```
 
@@ -54,9 +56,9 @@ Copy-Item jingshe_config.example.json jingshe_config.json
 
 ## 当前状态
 
-已完成：配置校验、后端抽象、模型懒加载注册、OpenAI 兼容接口（含 SSE 流式）、`doctor` 自检、mock 后端全链路、C++ 内核骨架（mock 后端）。
+已完成：配置校验、后端抽象、模型懒加载注册、OpenAI 兼容接口（含 SSE 流式）、`doctor` 自检、mock 后端全链路、C++ 内核（mock 后端）及其 pybind11 绑定、`native` 后端的 OpenVINO 自回归生成（CPU 与 Intel NPU，NPU 走 NPUW LLM 编译路径）。
 
-未完成：OpenVINO 后端的自回归生成（KV cache、采样、stop 序列）、tokenizer 与 chat template、原生内核与 Python 层的绑定、真实 token 计数、并发调度与指标。
+未完成：Python `openvino` 后端的自回归生成（只做设备探测与编译）、chat template（目前按 `role: content` 拼接）、真实 token 计数（`usage` 仍是近似值）、并发调度与指标。
 
 ---
 
@@ -90,6 +92,6 @@ Without an NPU or OpenVINO installed, set `backend` to `mock` in a model entry a
 
 ### Status
 
-Done: config validation, backend abstraction, lazy model registry, OpenAI-compatible endpoints (including SSE streaming), `doctor` self-check, full mock backend path, C++ kernel skeleton (mock backend).
+Done: config validation, backend abstraction, lazy model registry, OpenAI-compatible endpoints (including SSE streaming), `doctor` self-check, full mock backend path, the C++ kernel (mock backend) with its pybind11 binding, and autoregressive OpenVINO generation in the `native` backend (CPU and Intel NPU, with NPU compiled through the NPUW LLM path).
 
-Not done: autoregressive generation for the OpenVINO backend (KV cache, sampling, stop sequences), tokenizer and chat template, native kernel binding, real token counts, scheduling and metrics.
+Not done: autoregressive generation in the Python `openvino` backend (it only probes devices and compiles), a chat template (messages are currently joined as `role: content`), real token counts (`usage` is still approximate), scheduling and metrics.

@@ -23,11 +23,11 @@
 
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
-| `model` | string | 必填 | 模型包路径（OpenVINO IR 目录、`.onnx` 等） |
+| `model` | string | 必填 | 模型包路径；`native` 需 OpenVINO 导出目录（见 [backends.md](backends.md)） |
 | `alias` | string | 文件名去扩展名 | 对外暴露的模型名，即 API 里的 `model` 字段 |
-| `backend` | string | `openvino` | `openvino` 或 `mock` |
+| `backend` | string | `native` | `native`（C++ 内核，可生成）/ `openvino`（Python 探测与编译，生成未实现）/ `mock` |
 | `device` | string | `NPU` | OpenVINO 设备名：`NPU` / `GPU` / `CPU` / `AUTO` / `MULTI:{...}` |
-| `precision` | string | `fp16` | `fp16` / `fp32` / `int8` / `int4` |
+| `precision` | string | `fp16` | `fp16` / `fp32` / `int8` / `int4`；仅 Python `openvino` 后端用它设置编译精度，`native` 直接按 IR 自带精度编译 |
 | `max-context` | int | `4096` | 上下文上限，1–1000000 |
 | `device-id` | int | `0` | 多设备场景下的设备序号 |
 

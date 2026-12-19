@@ -34,7 +34,7 @@ Conventions:
 
 - `available()`: import `openvino` → build `ov.Core()` → list `available_devices`. Missing library returns `(False, "openvino is not installed: ...")`; library present but no device returns `(False, "no OpenVINO device")`.
 - `load()`: checks the `model` path exists first (else `path not found`), then calls `core.compile_model(path, device, {"PRECISION": ...})`. `precision` maps to OpenVINO's `FP16` / `FP32` / `INT8` / `INT4`. Underlying exceptions are wrapped in `ModelLoadError`, e.g. `model 'x': compile failed on NPU: <reason>`.
-- `generate()` / `stream()`: **not implemented**; they raise `ModelLoadError` pointing at `backend=mock`. Autoregressive generation needs a KV cache, a sampler, and stop-sequence handling — either a decode loop in Python or the native kernel (below).
+- `generate()` / `stream()`: **not implemented**; they raise `ModelLoadError` pointing at `backend=mock`. Autoregressive generation (KV cache, sampling, stop sequences) currently lives only in the native kernel's `native` backend (below).
 
 Dependency: `uv pip install -e ".[openvino]"` (installs `openvino>=2024.4`). Intel NPU also needs its plugin and driver; `doctor` reports "library missing" and "device missing" separately.
 
@@ -50,13 +50,17 @@ Dependency: `uv pip install -e ".[openvino]"` (installs `openvino>=2024.4`). Int
 
 ## Model package requirements
 
-The OpenVINO backend currently accepts anything `core.compile_model` takes directly: an OpenVINO IR directory (`.xml` + `.bin`) or `.onnx`.
+The `native` backend expects an OpenVINO export directory containing at least:
 
-For decoder-only LLMs, more is still needed (not implemented):
+- `openvino_model.xml` + `openvino_model.bin`: a stateful KV-cache autoregressive LLM IR with `input_ids` / `attention_mask` / `position_ids` (i64) and optionally a fourth `beam_idx` (i32) input.
+- `openvino_tokenizer.xml` + `.bin` and `openvino_detokenizer.xml` + `.bin`: tokenizer / detokenizer IRs compiled on CPU. The tokenizer IR uses extension ops from `openvino_tokenizers`; `native.py` registers the extension library via the `OPENVINO_TOKENIZERS_PATH_GENAI` convention.
 
-1. Tokenizer and chat template — they decide how `chat()` assembles the prompt and how `usage` counts tokens.
-2. Decode loop — KV cache management, sampling (temperature / top_p), stop-sequence matching, `max_tokens` truncation reporting `finish_reason: "length"`.
-3. Weight packaging convention — following basalt's `.basalt` pack idea: one directory holding IR, tokenizer, and config, so users do not assemble paths by hand.
+The Python `openvino` backend accepts anything `core.compile_model` takes directly (OpenVINO IR directory or `.onnx`), but it cannot generate.
+
+Still missing for decoder-only LLMs:
+
+1. Chat template — `chat()` currently just joins messages as `role: content`; `usage` is still a whitespace-word approximation, not real token counts.
+2. Weight packaging convention — following basalt's `.basalt` pack idea: one directory holding IR, tokenizer, and config, so users do not assemble paths by hand.
 
 ## Adding a backend
 
@@ -68,8 +72,9 @@ For decoder-only LLMs, more is still needed (not implemented):
 
 ## Native kernel status
 
-`native/` is a skeleton today:
-
-- `src/mock_backend.cpp` is implemented and built by default, producing the static library `libjingshe_kernel.a`.
-- `src/openvino_backend.cpp` is a draft and **has not been compiled** (no OpenVINO on this machine). It only joins the build with `-DJINGSHE_WITH_OPENVINO=ON` and a successful `find_package(OpenVINO)`; otherwise CMake prints one line and skips it.
-- There is no binding between the Python and C++ layers yet (no pybind11 / ctypes path). When that lands, decide who owns the `CompiledModel` lifetime, how errors cross the language boundary, and how streaming callbacks map onto Python generators.
+- `src/mock_backend.cpp`: mock kernel backend, built by default.
+- `src/openvino_backend.cpp`: OpenVINO generation kernel, built only with `-DJINGSHE_WITH_OPENVINO=ON` and a successful `find_package(OpenVINO)`; otherwise CMake prints one line and skips it.
+- `src/bindings.cpp`: pybind11 bindings; with `-DJINGSHE_WITH_PYTHON=ON` it produces the `jingshe_kernel` extension module (under `native/build/py/Release/`), loaded by `NativeBackend` in [engine/native.py](../../src/jingshe/engine/native.py). Generation runs in a GIL-free C++ loop; tokens return to Python through a queue via callback and are yielded from `stream()`.
+- Decode loop: each request creates its own `InferRequest` with an independent KV cache; the first step feeds the full prompt, later steps feed one new token plus its absolute position; temperature / top-p sampling and stop sequences are handled in C++.
+- **NPU path**: the dynamic `(?,?)` IR cannot be compiled directly (`Upper bounds are not specified`). When the device name contains `NPU`, the kernel follows `openvino.genai` and sets `NPU_USE_NPUW=YES`, `NPUW_LLM=YES`, `NPUW_LLM_BATCH_DIM`, `NPUW_LLM_SEQ_LEN_DIM`, `NPUW_LLM_MAX_PROMPT_LEN=1024`, `NPUW_LLM_MIN_RESPONSE_LEN=128`, deriving the batch / seq axes from the rank-4 `ReadValue` initial state shape (on the local model `[?,8,0,128]` → batch=0, seq=2). The NPUW generate stage requires `attention_mask` to cover all stored KV plus the current token, so on NPU every step passes an all-ones mask of cumulative length; CPU keeps passing only the current step's `seq_len` entries.
+- Known limits: each output token is one synchronous `infer()`, about 6 seconds per token on the local NPU; sampling decodes each token and matches stop sequences on the text; `finish_reason` is always `"stop"`.

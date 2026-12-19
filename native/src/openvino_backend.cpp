@@ -87,8 +87,10 @@ int sample_token(const float* logits, size_t n, float temperature, float top_p) 
 
 class OpenVinoModel : public Model {
  public:
-  OpenVinoModel(ov::CompiledModel compiled, ov::CompiledModel tokenizer, ov::CompiledModel detokenizer)
-      : compiled_(std::move(compiled)), tokenizer_(std::move(tokenizer)), detokenizer_(std::move(detokenizer)) {}
+  OpenVinoModel(ov::CompiledModel compiled, ov::CompiledModel tokenizer, ov::CompiledModel detokenizer,
+                bool is_npu)
+      : compiled_(std::move(compiled)), tokenizer_(std::move(tokenizer)), detokenizer_(std::move(detokenizer)),
+        is_npu_(is_npu) {}
 
   bool generate(const std::string& prompt, const GenerationParams& params,
                 const TokenCallback& on_token) override {
@@ -109,22 +111,25 @@ class OpenVinoModel : public Model {
 
       // --- fresh InferRequest: owns an independent KV cache state ---
       ov::InferRequest req = compiled_.create_infer_request();
-      const ov::Tensor& logits_out = req.get_output_tensor();  // single Result
 
       std::string emitted;
       std::string prev_text;
       for (int step = 0; step < params.max_tokens; ++step) {
         const size_t seq_len = step == 0 ? ids.size() : 1;
         const size_t position = ids.size() - 1;  // last occupied position
+        // NPUW LLM generate-stage staging requires the mask to cover the stored
+        // past plus the current token (llm_infer_request.cpp:277). The plain
+        // CPU/GPU dynamic graph only needs the current step's seq_len entries.
+        const size_t mask_len = is_npu_ ? position + 1 : seq_len;
         ov::Tensor in_ids(ov::element::i64, {1, static_cast<size_t>(seq_len)});
-        ov::Tensor in_mask(ov::element::i64, {1, static_cast<size_t>(seq_len)});
+        ov::Tensor in_mask(ov::element::i64, {1, mask_len});
         ov::Tensor in_pos(ov::element::i64, {1, static_cast<size_t>(seq_len)});
         ov::Tensor beam(ov::element::i32, {1});
         int64_t* idp = in_ids.data<int64_t>();
         int64_t* maskp = in_mask.data<int64_t>();
         int64_t* posp = in_pos.data<int64_t>();
+        for (size_t i = 0; i < mask_len; ++i) maskp[i] = 1;
         for (size_t i = 0; i < seq_len; ++i) {
-          maskp[i] = 1;
           posp[i] = static_cast<int64_t>(position - static_cast<long>(seq_len) + 1 + i);
           idp[i] = ids[ids.size() - static_cast<size_t>(seq_len) + i];
         }
@@ -135,6 +140,7 @@ class OpenVinoModel : public Model {
         if (compiled_.inputs().size() > 3) req.set_tensor(compiled_.inputs()[3], beam);
         req.infer();
 
+        ov::Tensor logits_out = req.get_tensor(compiled_.outputs()[0]);
         const float* logits = logits_out.data<float>();
         const size_t vocab = logits_out.get_size();
         const int64_t next = sample_token(logits, vocab, params.temperature, params.top_p);
@@ -174,6 +180,7 @@ class OpenVinoModel : public Model {
   ov::CompiledModel compiled_;
   ov::CompiledModel tokenizer_;
   ov::CompiledModel detokenizer_;
+  bool is_npu_ = false;
 };
 
 class OpenVinoBackend : public Backend {
@@ -205,7 +212,39 @@ class OpenVinoBackend : public Backend {
       }
       const std::string dir = spec.path;
       auto model = core.read_model(dir + "/openvino_model.xml", dir + "/openvino_model.bin");
-      auto compiled = core.compile_model(model, spec.device);
+      ov::AnyMap compile_props;
+      if (spec.device.find("NPU") != std::string::npos) {
+        // NPU cannot compile the dynamic (?,?) IR directly ("Upper bounds are
+        // not specified"); the official genai path compiles it as an NPUW LLM
+        // graph with static-shape reshaping driven by these properties
+        // (openvino.genai utils.cpp update_npu_config + get_kv_axes_pos).
+        // KV axes follow genai get_kv_axes_pos over the rank-4 ReadValue
+        // initial state [?,8,0,128] (batch, kv_heads, seq, head_dim):
+        // zero-length axis -> seq (2), dynamic axis -> batch (0).
+        size_t batch_axis = 0, seq_axis = 2;
+        for (const auto& op : model->get_ops()) {
+          if (op->get_type_name() != "ReadValue" || op->get_input_size() < 1) continue;
+          const auto shape = op->get_input_partial_shape(0);
+          if (shape.rank().is_dynamic() || shape.rank().get_length() != 4) continue;
+          size_t cand_batch = batch_axis, cand_seq = seq_axis;
+          bool has_seq = false;
+          for (size_t i = 0; i < 4; i++) {
+            if (shape[i] == 0) { cand_seq = i; has_seq = true; }
+            else if (shape[i].is_dynamic()) { cand_batch = i; }
+          }
+          if (!has_seq) continue;
+          batch_axis = cand_batch;
+          seq_axis = cand_seq;
+          break;
+        }
+        compile_props["NPU_USE_NPUW"] = std::string("YES");
+        compile_props["NPUW_LLM"] = std::string("YES");
+        compile_props["NPUW_LLM_BATCH_DIM"] = batch_axis;
+        compile_props["NPUW_LLM_SEQ_LEN_DIM"] = seq_axis;
+        compile_props["NPUW_LLM_MAX_PROMPT_LEN"] = uint32_t(1024);
+        compile_props["NPUW_LLM_MIN_RESPONSE_LEN"] = uint32_t(128);
+      }
+      auto compiled = core.compile_model(model, spec.device, compile_props);
       ov::CompiledModel tokenizer;
       ov::CompiledModel detokenizer;
       const bool has_tok = file_exists(dir + "/openvino_tokenizer.xml");
@@ -217,7 +256,9 @@ class OpenVinoBackend : public Backend {
         return nullptr;
       }
       error.clear();
-      return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer));
+      const bool is_npu = spec.device.find("NPU") != std::string::npos;
+      return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer),
+                                             is_npu);
     } catch (const std::exception& e) {
       error = std::string("load failed on ") + spec.device + ": " + e.what();
       return nullptr;

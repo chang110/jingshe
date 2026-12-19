@@ -39,7 +39,21 @@ cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON
 cmake --build native/build
 ```
 
-C++20, producing the static library `libjingshe_kernel.a`. Without OpenVINO installed, CMake prints `OpenVINO kernel: disabled (...)` and skips `openvino_backend.cpp` instead of failing — deliberate, so a pure-Python environment can still build the skeleton.
+C++20. Without `JINGSHE_WITH_PYTHON` this produces the static library `libjingshe_kernel.a`. Without OpenVINO installed, CMake prints `OpenVINO kernel: disabled (...)` and skips `openvino_backend.cpp` instead of failing — deliberate, so a pure-Python environment can still build the mock kernel.
+
+The default `backend: "native"` needs the pybind11 extension module `jingshe_kernel` (install `pybind11` and the OpenVINO extra first; paths below assume the `.venv` layout and a local CMake with Visual Studio):
+
+```powershell
+$py = (Resolve-Path .venv\Scripts\python.exe).Path
+$site = (Resolve-Path .venv\Lib\site-packages).Path
+cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON -DJINGSHE_WITH_PYTHON=ON `
+  -DPython3_EXECUTABLE="$py" `
+  -DOpenVINO_DIR="$site\openvino\cmake" `
+  -Dpybind11_DIR="$site\pybind11\share\cmake\pybind11"
+cmake --build native/build --config Release
+```
+
+The artifact is `native/build/py/Release/jingshe_kernel*.pyd`; [engine/native.py](../../src/jingshe/engine/native.py) adds that directory to `sys.path` automatically, or point `PYTHONPATH` at it. `tests/test_kernel.py` skips when the module is not built (so only the mock kernel contract is covered); once built it exercises the binding on the `.venv` Python. Real NPU / CPU generation is not part of the automated suite (slow and device-dependent) and needs a manual smoke run.
 
 `native/build/` is gitignored.
 

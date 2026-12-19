@@ -23,11 +23,11 @@ The config file is JSON, `jingshe_config.json` by default (override with `jingsh
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `model` | string | required | Model package path (OpenVINO IR directory, `.onnx`, …) |
+| `model` | string | required | Model package path; `native` needs an OpenVINO export directory (see [backends.md](backends.md)) |
 | `alias` | string | file stem | Public model name, i.e. the `model` field in API requests |
-| `backend` | string | `openvino` | `openvino` or `mock` |
+| `backend` | string | `native` | `native` (C++ kernel, generates) / `openvino` (Python probe + compile, no generation yet) / `mock` |
 | `device` | string | `NPU` | OpenVINO device: `NPU` / `GPU` / `CPU` / `AUTO` / `MULTI:{...}` |
-| `precision` | string | `fp16` | `fp16` / `fp32` / `int8` / `int4` |
+| `precision` | string | `fp16` | `fp16` / `fp32` / `int8` / `int4`; only the Python `openvino` backend uses it for the `PRECISION` compile hint — `native` compiles with the IR's own precision |
 | `max-context` | int | `4096` | Context limit, 1–1000000 |
 | `device-id` | int | `0` | Device index for multi-device setups |
 

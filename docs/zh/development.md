@@ -39,7 +39,21 @@ cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON
 cmake --build native/build
 ```
 
-C++20，产出静态库 `libjingshe_kernel.a`。没装 OpenVINO 时 CMake 打印 `OpenVINO kernel: disabled (...)` 并跳过 `openvino_backend.cpp`，不会报错——这是有意的，让纯 Python 环境也能构建骨架。
+不开启 `JINGSHE_WITH_PYTHON` 时产出静态库 `libjingshe_kernel.a`。没装 OpenVINO 时 CMake 打印 `OpenVINO kernel: disabled (...)` 并跳过 `openvino_backend.cpp`，不会报错——这是有意的，让纯 Python 环境也能构建 mock 内核。
+
+服务默认的 `backend: "native"` 需要 pybind11 扩展模块 `jingshe_kernel`（先装好 `pybind11` 和 OpenVINO extra；以下路径按 `.venv` 布局，用本机 CMake 与 Visual Studio 构建）：
+
+```powershell
+$py = (Resolve-Path .venv\Scripts\python.exe).Path
+$site = (Resolve-Path .venv\Lib\site-packages).Path
+cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON -DJINGSHE_WITH_PYTHON=ON `
+  -DPython3_EXECUTABLE="$py" `
+  -DOpenVINO_DIR="$site\openvino\cmake" `
+  -Dpybind11_DIR="$site\pybind11\share\cmake\pybind11"
+cmake --build native/build --config Release
+```
+
+产物在 `native/build/py/Release/jingshe_kernel*.pyd`，[engine/native.py](../../src/jingshe/engine/native.py) 会自动把它加入 `sys.path`；也可以设置 `PYTHONPATH` 指向该目录。`tests/test_kernel.py` 在模块未构建时自动跳过，只测 mock 内核契约；构建后会在 `.venv` 的 Python 上测试绑定。真机 NPU / CPU 生成没有纳入自动测试（慢且依赖设备），需要手工冒烟。
 
 `native/build/` 已在 `.gitignore` 里。
 

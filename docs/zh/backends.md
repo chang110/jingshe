@@ -34,7 +34,7 @@ C++ 侧 [native/include/jingshe/backend.h](../../native/include/jingshe/backend.
 
 - `available()`：导入 `openvino` → 建 `ov.Core()` → 列 `available_devices`。没装库返回 `(False, "openvino is not installed: ...")`，装了但没设备返回 `(False, "no OpenVINO device")`。
 - `load()`：先查 `model` 路径存在（不存在抛 `path not found`），再 `core.compile_model(path, device, {"PRECISION": ...})`。`precision` 映射到 OpenVINO 的 `FP16` / `FP32` / `INT8` / `INT4`。底层异常统一包成 `ModelLoadError`，消息形如 `model 'x': compile failed on NPU: <原因>`。
-- `generate()` / `stream()`：**未实现**，抛 `ModelLoadError` 并提示改用 `backend=mock`。原因是自回归生成需要 KV cache、采样器和 stop 序列处理，这部分要么在 Python 里写解码循环，要么下沉到原生内核（见下）。
+- `generate()` / `stream()`：**未实现**，抛 `ModelLoadError` 并提示改用 `backend=mock`。自回归生成（KV cache、采样、stop 序列）目前只在原生内核的 `native` 后端里实现（见下）。
 
 依赖：`uv pip install -e ".[openvino]"`（装 `openvino>=2024.4`）。Intel NPU 还需要对应的 NPU 插件与驱动，`doctor` 会把"库缺失"和"设备缺失"分开报。
 
@@ -50,13 +50,17 @@ C++ 侧 [native/include/jingshe/backend.h](../../native/include/jingshe/backend.
 
 ## 模型包要求
 
-OpenVINO 后端目前接受 `core.compile_model` 能直接吃下的东西：OpenVINO IR 目录（含 `.xml` + `.bin`）或 `.onnx`。
+`native` 后端要求模型是一个 OpenVINO 导出目录，至少包含：
 
-对 decoder-only LLM，还需要（尚未实现）：
+- `openvino_model.xml` + `openvino_model.bin`：stateful KV cache 的自回归 LLM IR，接口为 `input_ids` / `attention_mask` / `position_ids`（i64），可带第 4 个 `beam_idx`（i32）。
+- `openvino_tokenizer.xml` + `.bin` 与 `openvino_detokenizer.xml` + `.bin`：tokenizer / detokenizer IR，在 CPU 上编译。tokenizer IR 用到 `openvino_tokenizers` 的扩展算子，`native.py` 会按 `OPENVINO_TOKENIZERS_PATH_GENAI` 约定登记扩展库。
 
-1. tokenizer 与 chat template —— 决定 `chat()` 怎么拼 prompt、`usage` 怎么算 token。
-2. 解码循环 —— KV cache 管理、采样（temperature / top_p）、stop 序列匹配、`max_tokens` 截断并报 `finish_reason: "length"`。
-3. 权重打包约定 —— 参考 basalt 的 `.basalt` pack 思路：把 IR、tokenizer、配置打成一个目录，避免用户手工拼路径。
+Python `openvino` 后端接受 `core.compile_model` 能直接吃下的东西：OpenVINO IR 目录或 `.onnx`，但不支持生成。
+
+对 decoder-only LLM，尚未实现：
+
+1. chat template —— 目前 `chat()` 只是把消息按 `role: content` 拼接；`usage` 仍用空白分词近似，不是真实 token 计数。
+2. 权重打包约定 —— 参考 basalt 的 `.basalt` pack 思路：把 IR、tokenizer、配置打成一个目录，避免用户手工拼路径。
 
 ## 新增一个后端
 
@@ -68,8 +72,9 @@ OpenVINO 后端目前接受 `core.compile_model` 能直接吃下的东西：Open
 
 ## 原生内核现状
 
-`native/` 目前是骨架：
-
-- `src/mock_backend.cpp` 已实现，CMake 默认构建，产出静态库 `libjingshe_kernel.a`。
-- `src/openvino_backend.cpp` 是草稿，**未编译验证**（本机没装 OpenVINO）。它按 `-DJINGSHE_WITH_OPENVINO=ON` 且 `find_package(OpenVINO)` 成功时才参与构建，关掉时 CMake 打印一行提示并跳过。
-- Python 层与 C++ 层之间还没有绑定（无 pybind11 / ctypes 调用路径）。真正接上时要决定：谁持有 `CompiledModel` 的生命周期、错误怎么跨语言边界传、流式回调怎么映射到 Python 生成器。
+- `src/mock_backend.cpp`：mock 内核后端，CMake 默认构建。
+- `src/openvino_backend.cpp`：OpenVINO 生成内核，只在 `-DJINGSHE_WITH_OPENVINO=ON` 且 `find_package(OpenVINO)` 成功时参与构建；否则 CMake 打印一行提示并跳过。
+- `src/bindings.cpp`：pybind11 绑定；`-DJINGSHE_WITH_PYTHON=ON` 时产出扩展模块 `jingshe_kernel`（`native/build/py/Release/`），[engine/native.py](../../src/jingshe/engine/native.py) 的 `NativeBackend` 加载它。生成在释放 GIL 的 C++ 循环中执行，token 通过回调交回 Python 的队列，再由 `stream()` 产出。
+- 生成循环：每个请求新建 `InferRequest` 持有独立 KV cache；首步喂入完整 prompt，之后每步喂入一个新 token 和它的绝对位置；温度 / top-p 采样与 stop 序列在 C++ 里处理。
+- **NPU 路径**：不能直接编译动态 shape 的 `(?,?)` IR（`Upper bounds are not specified`）。内核检测到设备名含 `NPU` 时，按 `openvino.genai` 的做法设置 `NPU_USE_NPUW=YES`、`NPUW_LLM=YES`、`NPUW_LLM_BATCH_DIM`、`NPUW_LLM_SEQ_LEN_DIM`、`NPUW_LLM_MAX_PROMPT_LEN=1024`、`NPUW_LLM_MIN_RESPONSE_LEN=128`，其中 batch / seq 轴从 `ReadValue` 的 rank-4 初始状态形状推得（本机模型为 `[?,8,0,128]` → batch=0、seq=2）。NPUW 的 generate 阶段要求 `attention_mask` 覆盖全部已存 KV 加当前 token，所以 NPU 每步传累计长度的全 1 mask；CPU 仍只传当前步的 `seq_len` 个元素。
+- 已知限制：每产出 1 个 token 是一次同步 `infer()`，本机 NPU 上约 6 秒 / token；采样按 token 解码后逐段做 stop 匹配；`finish_reason` 恒为 `"stop"`。

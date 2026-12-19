@@ -56,11 +56,15 @@ C++ 侧 [backend.h](../../native/include/jingshe/backend.h) 是同一份契约�
 - `health()`：返回每个模型的状态字符串，**不触发加载**，所以 `/health` 可以频繁调用。
 - 构造时校验别名唯一，重复直接 `ValueError`。
 
+### engine/native.py
+
+`NativeBackend` 包装 pybind11 模块 `jingshe_kernel`（见 [backends.md](backends.md) 的原生内核现状）：`available()` / `load()` 直接转发给 C++ 的 `Backend`；`NativeModel.stream()` 起一个线程跑 C++ `generate()`，token 回调写入 `queue.Queue`，Python 生成器从队列取出并逐段 yield。C++ 侧异常在线程里捕获后经队列重抛为 `ModelLoadError`。模块未构建时 `available()` 返回 `(False, "jingshe_kernel module not built ...")`，`load()` 抛 `ModelLoadError`。
+
 ### engine/openvino.py
 
 `available()` 导入 `openvino`、建 `ov.Core()`、列出可用设备；`load()` 检查路径存在，再按 `precision` 映射成 OpenVINO 的 `PRECISION` 属性去 `compile_model`。任何底层异常都包装成 `ModelLoadError`，并把设备名带进消息里。
 
-`generate()` 目前抛 `ModelLoadError` 并提示改用 mock：自回归生成还没接（见 [backends.md](backends.md) 的待办）。
+`generate()` 目前抛 `ModelLoadError` 并提示改用 mock 或 native：自回归生成只在原生内核里（见 [backends.md](backends.md)）。
 
 ### engine/mock.py
 

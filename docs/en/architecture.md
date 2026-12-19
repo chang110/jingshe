@@ -54,11 +54,15 @@ The contract itself:
 - `health()`: returns per-model status strings and **does not load**, so `/health` is safe to poll.
 - The constructor rejects duplicate aliases with `ValueError`.
 
+### engine/native.py
+
+`NativeBackend` wraps the pybind11 module `jingshe_kernel` (see [backends.md](backends.md), native kernel status): `available()` / `load()` forward to the C++ `Backend`; `NativeModel.stream()` runs C++ `generate()` on a thread, the token callback writes into a `queue.Queue`, and the Python generator yields from that queue. Exceptions in the C++ thread are captured and re-raised as `ModelLoadError` on the consumer side. When the module has not been built, `available()` returns `(False, "jingshe_kernel module not built ...")` and `load()` raises `ModelLoadError`.
+
 ### engine/openvino.py
 
 `available()` imports `openvino`, builds `ov.Core()`, lists devices. `load()` checks the path exists, then calls `compile_model` with the `PRECISION` property derived from `precision`. Any underlying exception is wrapped in `ModelLoadError` carrying the device name.
 
-`generate()` currently raises `ModelLoadError` pointing at the mock backend: autoregressive generation is not wired up yet (see [backends.md](backends.md)).
+`generate()` currently raises `ModelLoadError` pointing at the mock or native backend: autoregressive generation lives only in the native kernel (see [backends.md](backends.md)).
 
 ### engine/mock.py
 
