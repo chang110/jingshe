@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "log-level": "info",
+  "models": [
+    {
+      "model": "models/qwen3-4b-openvino",
+      "alias": "qwen3",
+      "backend": "openvino",
+      "device": "NPU",
+      "precision": "int4",
+      "max-context": 8192
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "api-keys": []
+  }
+}

@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Models & weights
+models/
+*.onnx
+*.bin
+*.weights
+
+# Native build output
+native/build/
+native/install/
+
+# Editor settings with machine-specific paths
+.vscode/
+.idea/
+
+# Local config with machine-specific paths
+jingshe_config.local.json
