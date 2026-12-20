@@ -41,6 +41,14 @@ class ModelConfig(BaseModel):
         alias="npu-compiler-dq",
         description="Force compiler dynamic quantization; auto disables it on NPU 3720 for INT8 IRs.",
     )
+    npu_fold: bool | None = Field(
+        default=None,
+        alias="npu-fold",
+        description=(
+            "NPUW layer folding; auto unfolds on NPU 3720 (~50ms/decode step, ~3min first compile "
+            "with cache) instead of ~1s/step folded."
+        ),
+    )
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 

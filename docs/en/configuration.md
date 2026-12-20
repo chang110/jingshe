@@ -25,6 +25,7 @@ The configuration is a UTF-8 JSON file validated by Pydantic; unknown fields are
 | `npu-max-prompt-len` | `null` | `null` or `64..1000000`; NPUW static prompt window, rounded up to a multiple of 64. `null` selects 512 on NPU 3720 and 1024 elsewhere. NPU only |
 | `npu-min-response-len` | `null` | `null` or `64..1000000`; NPUW static response window, rounded up to a multiple of 64. `null` selects 64 on NPU 3720 and 128 elsewhere. NPU only |
 | `npu-compiler-dq` | `null` | `null`, `true`, or `false`; compiler dynamic quantization. `null` disables it automatically on NPU 3720 and keeps the driver default elsewhere; booleans force the setting. NPU only |
+| `npu-fold` | `null` | `null`, `true`, or `false`; NPUW layer folding. `null` automatically sets `NPUW_FOLD=NO` on NPU 3720 (~40–70 ms per decode step, ~3-minute first compile cached under the model directory `npu_cache/`, ~7 s warm loads), keeps the driver default elsewhere; booleans force folding (`true`) or unfolding (`false`). NPU only |
 | `device-id` | `0` | Reserved device index |
 | `max-num-seqs` | `1` | `1..64`; maximum concurrent generations (execution slots) for this model |
 | `max-queue` | `0` | `0..4096`; maximum **waiting** requests, `0` means unbounded. Full queues return 429 `queue_full` |

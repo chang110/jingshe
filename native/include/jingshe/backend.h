@@ -26,6 +26,13 @@ struct ModelSpec {
   int npu_min_response_len{0};
   // NPU 3720 compiler dynamic quantization: -1 auto (off), 0 off, 1 on.
   int npu_compiler_dq{-1};
+  // NPUW subgraph folding. Folding each transformer layer into a callable
+  // function (NPUW_FOLD=YES) adds per-call prologue/epilogue overhead that
+  // costs ~1s per decode step on NPU 3720; unfolding (NPUW_FOLD=NO) removes
+  // it (~50ms/step) at the price of a ~3-minute first compile, so it needs a
+  // persistent compile cache (NPUW_CACHE_DIR). -1 auto (unfold on 3720, keep
+  // the driver default elsewhere), 0 unfold, 1 fold.
+  int npu_fold{-1};
 };
 
 struct GenerationParams {

@@ -299,6 +299,7 @@ class NativeBackend(Backend):
                 npu_max_prompt_len=config.npu_max_prompt_len or 0,
                 npu_min_response_len=config.npu_min_response_len or 0,
                 npu_compiler_dq=-1 if config.npu_compiler_dq is None else int(config.npu_compiler_dq),
+                npu_fold=-1 if config.npu_fold is None else int(config.npu_fold),
             )
         except Exception as exc:  # noqa: BLE001
             raise ModelLoadError(f"model '{config.name}': {exc}") from exc

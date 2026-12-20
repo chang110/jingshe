@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -713,6 +714,25 @@ class OpenVinoBackend : public Backend {
           compile_props["NPU_COMPILER_DYNAMIC_QUANTIZATION"] = std::string("YES");
         } else if (spec.npu_compiler_dq == 0 || legacy_npu) {
           compile_props["NPU_COMPILER_DYNAMIC_QUANTIZATION"] = std::string("NO");
+        }
+        // NPUW_FOLD packs matched layers into callable functions. On NPU 3720
+        // the per-call prologue/epilogue (tensor re-binding plus closure
+        // unpack) dominates decode: measured 1.02s/step folded vs 0.047s
+        // unfolded on Qwen3-1.7B. Unfolding compiles every layer inline, so
+        // the first compile takes ~3min; the NPUW_CACHE_DIR below makes that
+        // a one-time cost (~7s warm load).
+        if (spec.npu_fold == 1) {
+          compile_props["NPUW_FOLD"] = std::string("YES");
+        } else if (spec.npu_fold == 0 || legacy_npu) {
+          compile_props["NPUW_FOLD"] = std::string("NO");
+        }
+        // Persist NPUW compiler outputs next to the model. Without this the
+        // unfolded graph would recompile on every process start. A read-only
+        // model directory only costs the cache (loading still works).
+        std::error_code cache_ec;
+        const std::filesystem::path cache_dir = std::filesystem::path(dir) / "npu_cache";
+        if (std::filesystem::create_directories(cache_dir, cache_ec) || !cache_ec) {
+          compile_props["NPUW_CACHE_DIR"] = cache_dir.string();
         }
         // These windows are compile-time constants for the NPUW LLM graph;
         // neither genai's token-level attention hint nor PYRAMID generated a

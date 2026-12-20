@@ -25,6 +25,7 @@
 | `npu-max-prompt-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 prompt 窗口；向上对齐到 64。`null` 时 NPU 3720 用 512、其它用 1024。仅 NPU |
 | `npu-min-response-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 response 窗口；向上对齐到 64。`null` 时 NPU 3720 用 64、其它用 128。仅 NPU |
 | `npu-compiler-dq` | `null` | `null` / `true` / `false`。编译器动态量化：`null` 在 NPU 3720 自动关闭、其它沿用驱动默认；布尔值显式强制。仅 NPU |
+| `npu-fold` | `null` | `null` / `true` / `false`。NPUW 层折叠：`null` 在 NPU 3720 自动设为 `NPUW_FOLD=NO`（每 decode 步约 40–70ms，首次编译约 3 分钟、编译产物缓存在模型目录 `npu_cache/`，热加载约 7s），其它架构沿用驱动默认；布尔值显式强制（`true` 折叠、`false` 展开）。仅 NPU |
 | `device-id` | `0` | 保留的设备编号字段 |
 | `max-num-seqs` | `1` | `1..64`，该模型同时生成的最大请求数（执行槽位） |
 | `max-queue` | `0` | `0..4096`，**等待中**请求上限；`0` 表示不限。满时返回 429 `queue_full` |
