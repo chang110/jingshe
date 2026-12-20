@@ -210,7 +210,7 @@ class PyBackend {
   // Throws std::runtime_error (RuntimeError in Python) when loading fails.
   PyModel* load(const std::string& path, const std::string& alias, const std::string& device, int max_context,
                 int npu_max_prompt_len, int npu_min_response_len, int npu_compiler_dq, int npu_fold,
-                int npu_spec_tokens) {
+                int npu_spec_tokens, int npu_tiles, const std::string& npu_prefill_hint) {
     jingshe::ModelSpec spec;
     spec.path = path;
     spec.alias = alias;
@@ -221,6 +221,8 @@ class PyBackend {
     spec.npu_compiler_dq = npu_compiler_dq;
     spec.npu_fold = npu_fold;
     spec.npu_spec_tokens = npu_spec_tokens;
+    spec.npu_tiles = npu_tiles;
+    spec.npu_prefill_hint = npu_prefill_hint;
     std::string error;
     auto model = backend_->load(spec, error);
     if (!model) {
@@ -282,7 +284,8 @@ PYBIND11_MODULE(jingshe_kernel, m) {
       .def("available", &PyBackend::available)
       .def("load", &PyBackend::load, py::arg("path"), py::arg("alias"), py::arg("device"), py::arg("max_context") = 4096,
            py::arg("npu_max_prompt_len") = 0, py::arg("npu_min_response_len") = 0, py::arg("npu_compiler_dq") = -1,
-           py::arg("npu_fold") = -1, py::arg("npu_spec_tokens") = 0, py::return_value_policy::take_ownership);
+           py::arg("npu_fold") = -1, py::arg("npu_spec_tokens") = 0, py::arg("npu_tiles") = 0,
+           py::arg("npu_prefill_hint") = "", py::return_value_policy::take_ownership);
 
   m.def("make_mock_backend", [] { return PyBackend(jingshe::make_mock_backend()); },
         py::return_value_policy::take_ownership);

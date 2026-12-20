@@ -21,9 +21,11 @@ The configuration is a UTF-8 JSON file validated by Pydantic; unknown fields are
 | `backend` | `"native"` | `native` (C++ kernel, production generation path), `openvino` (Python probe/compile only), or `mock` |
 | `device` | `"NPU"` | OpenVINO device such as `CPU`, `GPU`, `AUTO`, `MULTI:CPU,GPU`; `NPU` enables the NPUW LLM compile properties |
 | `precision` | `"fp16"` | `fp16`, `fp32`, `int8`, or `int4`; configuration metadata |
-| `max-context` | `4096` | `1..1000000`; requested context limit. `native` uses the smaller of this and the runtime limit, and rejects prompts beyond the effective context. The default NPU static window is only 576; see [Backends](backends.md) |
-| `npu-max-prompt-len` | `null` | `null` or `64..1000000`; NPUW static prompt window, rounded up to a multiple of 64. `null` selects 512 on NPU 3720 and 1024 elsewhere. NPU only |
+| `max-context` | `4096` | `1..1000000`; requested context limit. `native` uses the smaller of this and the runtime limit, and rejects prompts beyond the effective context. The default NPU static window is only 320; see [Backends](backends.md) |
+| `npu-max-prompt-len` | `null` | `null` or `64..1000000`; NPUW static prompt window, rounded up to a multiple of 64. `null` selects 256 on NPU 3720 and 1024 elsewhere. NPU only |
 | `npu-min-response-len` | `null` | `null` or `64..1000000`; NPUW static response window, rounded up to a multiple of 64. `null` selects 64 on NPU 3720 and 128 elsewhere. NPU only |
+| `npu-tiles` | `null` | `null` or `1..8`; forces the driver `NPU_TILES` value. `null` keeps the NPUW default (single tile on 3720; two tiles measured slower here). Changes the compiled graph and requires a cache recompile. NPU only |
+| `npu-prefill-hint` | `null` | `null`, `DYNAMIC`, or `STATIC`; NPUW prefill mode hint. `null` keeps the default (measured no difference here). Changes the compiled graph and requires a cache recompile. NPU only |
 | `npu-compiler-dq` | `null` | `null`, `true`, or `false`; compiler dynamic quantization. `null` disables it automatically on NPU 3720 and keeps the driver default elsewhere; booleans force the setting. NPU only |
 | `npu-fold` | `null` | `null`, `true`, or `false`; NPUW layer folding. `null` automatically sets `NPUW_FOLD=NO` on NPU 3720 (~40–70 ms per decode step, ~3-minute first compile cached under the model directory `npu_cache/`, ~7 s warm loads), keeps the driver default elsewhere; booleans force folding (`true`) or unfolding (`false`). NPU only |
 | `device-id` | `0` | Reserved device index |

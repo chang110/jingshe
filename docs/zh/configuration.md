@@ -21,9 +21,11 @@
 | `backend` | `"native"` | `native`（C++ 内核，生产生成路径）、`openvino`（Python 探测/编译，不能生成）、`mock` |
 | `device` | `"NPU"` | OpenVINO 设备串，例如 `CPU`、`GPU`、`AUTO`、`MULTI:CPU,GPU`；`NPU` 走 NPUW LLM 编译属性 |
 | `precision` | `"fp16"` | `fp16` / `fp32` / `int8` / `int4`，配置元数据 |
-| `max-context` | `4096` | `1..1000000`。请求的上下文上限；`native` 取它与运行时约束的较小值，截断/拒绝超出有效上下文的请求。NPU 默认静态窗口只有 576，详见[后端](backends.md) |
-| `npu-max-prompt-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 prompt 窗口；向上对齐到 64。`null` 时 NPU 3720 用 512、其它用 1024。仅 NPU |
+| `max-context` | `4096` | `1..1000000`。请求的上下文上限；`native` 取它与运行时约束的较小值，截断/拒绝超出有效上下文的请求。NPU 默认静态窗口只有 320，详见[后端](backends.md) |
+| `npu-max-prompt-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 prompt 窗口；向上对齐到 64。`null` 时 NPU 3720 用 256、其它用 1024。仅 NPU |
 | `npu-min-response-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 response 窗口；向上对齐到 64。`null` 时 NPU 3720 用 64、其它用 128。仅 NPU |
+| `npu-tiles` | `null` | `null` 或 `1..8`。强制驱动 `NPU_TILES` 值；`null` 沿用 NPUW 默认（3720 单 tile，本机实测双 tile 更慢）。改变编译图，需重编译缓存。仅 NPU |
+| `npu-prefill-hint` | `null` | `null` / `DYNAMIC` / `STATIC`。NPUW prefill 模式提示；`null` 沿用默认（本机实测无差异）。改变编译图，需重编译缓存。仅 NPU |
 | `npu-compiler-dq` | `null` | `null` / `true` / `false`。编译器动态量化：`null` 在 NPU 3720 自动关闭、其它沿用驱动默认；布尔值显式强制。仅 NPU |
 | `npu-fold` | `null` | `null` / `true` / `false`。NPUW 层折叠：`null` 在 NPU 3720 自动设为 `NPUW_FOLD=NO`（每 decode 步约 40–70ms，首次编译约 3 分钟、编译产物缓存在模型目录 `npu_cache/`，热加载约 7s），其它架构沿用驱动默认；布尔值显式强制（`true` 折叠、`false` 展开）。仅 NPU |
 | `device-id` | `0` | 保留的设备编号字段 |

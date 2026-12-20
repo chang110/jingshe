@@ -301,6 +301,8 @@ class NativeBackend(Backend):
                 npu_compiler_dq=-1 if config.npu_compiler_dq is None else int(config.npu_compiler_dq),
                 npu_fold=-1 if config.npu_fold is None else int(config.npu_fold),
                 npu_spec_tokens=0 if not config.speculative else (config.spec_max_tokens or 8),
+                npu_tiles=0 if config.npu_tiles is None else config.npu_tiles,
+                npu_prefill_hint="" if config.npu_prefill_hint is None else config.npu_prefill_hint,
             )
         except Exception as exc:  # noqa: BLE001
             raise ModelLoadError(f"model '{config.name}': {exc}") from exc

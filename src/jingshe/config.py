@@ -49,6 +49,25 @@ class ModelConfig(BaseModel):
             "with cache) instead of ~1s/step folded."
         ),
     )
+    npu_tiles: int | None = Field(
+        default=None,
+        alias="npu-tiles",
+        ge=1,
+        le=32,
+        description=(
+            "Force the driver's NPU_TILES compilation property. NPU 3720 has two tiles but NPUW "
+            "keeps single-tile settings for it; benchmarking hook with its own compile cache. "
+            "None keeps the NPUW default."
+        ),
+    )
+    npu_prefill_hint: str | None = Field(
+        default=None,
+        alias="npu-prefill-hint",
+        description=(
+            "NPUW_LLM_PREFILL_HINT override (STATIC or DYNAMIC). STATIC forces the static prefill "
+            "graph; DYNAMIC keeps the driver's chunked prefill. None keeps the default."
+        ),
+    )
     speculative: bool | None = Field(
         default=None,
         description=(

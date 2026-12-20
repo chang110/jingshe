@@ -447,6 +447,58 @@ class OpenVinoModel : public Model {
   int context_length() const override { return context_length_; }
   int max_prompt_length() const override { return max_prompt_length_; }
 
+  // Touch the NPU once at load and keep the request: the first infer of any
+  // InferRequest pays ~1.0-1.3s on 3720 for driver-side graph/pipeline setup
+  // and KV backing, and every fresh request pays it again. A single-token
+  // infer only warms the generate fast path, so warm with a 2-token prefill
+  // to also cover the NPUW prefill path initialization. Loading keeps one
+  // pooled request, so the load pays the cold cost once and every user
+  // request starts at the steady-state prefill cost. Best-effort: a failing
+  // warmup only leaves the cold cost in place.
+  void warmup() {
+    if (!is_npu_) return;
+    try {
+      pooled_req_ = compiled_.create_infer_request();
+      ov::Tensor in_ids(ov::element::i64, {1, 2});
+      int64_t* ids_ptr = in_ids.data<int64_t>();
+      ids_ptr[0] = 0;
+      ids_ptr[1] = 0;
+      ov::Tensor in_mask(ov::element::i64, {1, 2});
+      in_mask.data<int64_t>()[0] = 1;
+      in_mask.data<int64_t>()[1] = 1;
+      ov::Tensor in_pos(ov::element::i64, {1, 2});
+      in_pos.data<int64_t>()[0] = 0;
+      in_pos.data<int64_t>()[1] = 1;
+      pooled_req_.set_tensor(compiled_.inputs()[0], in_ids);
+      pooled_req_.set_tensor(compiled_.inputs()[1], in_mask);
+      pooled_req_.set_tensor(compiled_.inputs()[2], in_pos);
+      if (compiled_.inputs().size() > 3) {
+        ov::Tensor beam(ov::element::i32, {1});
+        beam.data<int32_t>()[0] = 0;
+        pooled_req_.set_tensor(compiled_.inputs()[3], beam);
+      }
+      pooled_req_.infer();
+      // The single-token generate path has its own first-infer setup; warm
+      // it too so both entry paths start steady-state.
+      pooled_req_.reset_state();
+      ov::Tensor g_ids(ov::element::i64, {1, 1});
+      g_ids.data<int64_t>()[0] = 0;
+      ov::Tensor g_mask(ov::element::i64, {1, 1});
+      g_mask.data<int64_t>()[0] = 1;
+      ov::Tensor g_pos(ov::element::i64, {1, 1});
+      g_pos.data<int64_t>()[0] = 0;
+      pooled_req_.set_tensor(compiled_.inputs()[0], g_ids);
+      pooled_req_.set_tensor(compiled_.inputs()[1], g_mask);
+      pooled_req_.set_tensor(compiled_.inputs()[2], g_pos);
+      pooled_req_.infer();
+      pooled_req_.reset_state();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[jingshe] warmup failed (spec=%d): %s\n", spec_tokens_, e.what());
+      pooled_req_ = ov::InferRequest{};
+      // Best-effort only.
+    }
+  }
+
   std::vector<int64_t> tokenize(const std::string& text) {
     std::lock_guard<std::mutex> lock(tok_mutex_);
     ov::InferRequest req = tokenizer_.create_infer_request();
@@ -530,9 +582,15 @@ class OpenVinoModel : public Model {
         seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
       }
 
-      // --- fresh InferRequest: owns an independent KV cache state ---
+      // --- pooled InferRequest: reusing one request avoids the ~1.3s
+      //     per-request first-infer cost on 3720; reset_state() restores a
+      //     clean KV/stored-token state per generation ---
       phase = Clock::now();
-      ov::InferRequest req = compiled_.create_infer_request();
+      if (!pooled_req_) {
+        pooled_req_ = compiled_.create_infer_request();
+      }
+      ov::InferRequest req = pooled_req_;
+      req.reset_state();
       lap(profile.request_create_ms, phase);
       // The detokenizer decodes the complete token sequence, including the
       // prompt. Seed `emitted` with that baseline so the first event carries
@@ -934,6 +992,11 @@ class OpenVinoModel : public Model {
   int spec_tokens_ = 0;
   bool debug_spec_ = false;
   bool closed_ = false;
+  // Pooled NPU request: the first infer of any fresh InferRequest pays ~1.3s
+  // on 3720 (driver graph setup + KV backing), so every user request reuses
+  // this one and reset_state() before each generation. Guarded by
+  // infer_mutex_ like all other request use.
+  ov::InferRequest pooled_req_;
   std::mutex infer_mutex_;
   std::mutex tok_mutex_;
 };
@@ -1035,8 +1098,10 @@ class OpenVinoBackend : public Backend {
         // Persist NPUW compiler outputs next to the model. Without this the
         // unfolded graph would recompile on every process start. A read-only
         // model directory only costs the cache (loading still works). The
-        // speculative K changes the static generate reshape, so it gets its
-        // own cache directory: a K=1 and a K=8 graph must never share one.
+        // speculative K, the static KV windows, and the tile count all change
+        // the compiled graph, so each combination gets its own directory: a
+        // K=1 and a K=8 graph, or a 64-token and a 128-token window, must
+        // never share one.
         std::error_code cache_ec;
         std::filesystem::path cache_dir = std::filesystem::path(dir) / "npu_cache";
         if (spec.npu_spec_tokens > 1) {
@@ -1044,13 +1109,15 @@ class OpenVinoBackend : public Backend {
           compile_props["NPUW_LLM_MAX_GENERATION_TOKEN_LEN"] = static_cast<uint32_t>(spec_tokens);
           cache_dir = std::filesystem::path(dir) / ("npu_cache_spec" + std::to_string(spec_tokens));
         }
-        if (std::filesystem::create_directories(cache_dir, cache_ec) || !cache_ec) {
-          compile_props["NPUW_CACHE_DIR"] = cache_dir.string();
-        }
         // These windows are compile-time constants for the NPUW LLM graph;
         // neither genai's token-level attention hint nor PYRAMID generated a
-        // faster graph here. NPUW rounds both dimensions up to 64.
-        const uint32_t default_prompt = legacy_npu ? 512 : 1024;
+        // faster graph here. NPUW rounds both dimensions up to 64. On 3720
+        // the per-request prefill fixed cost scales with the prompt window
+        // (measured 106ms@64, 147ms@128, 322ms@256, 645ms@512), so the
+        // default prefers 256 tokens (~400-600 Chinese characters); raise
+        // npu_max_prompt_len for longer prompts, paying the extra per-request
+        // cost.
+        const uint32_t default_prompt = legacy_npu ? 256 : 1024;
         const uint32_t default_response = legacy_npu ? 64 : 128;
         const uint32_t prompt_len =
             spec.npu_max_prompt_len > 0 ? static_cast<uint32_t>(spec.npu_max_prompt_len) : default_prompt;
@@ -1059,6 +1126,25 @@ class OpenVinoBackend : public Backend {
         const auto align64 = [](uint32_t value) { return ((value + 63u) / 64u) * 64u; };
         const uint32_t compiled_prompt = align64(prompt_len);
         const uint32_t compiled_response = align64(response_len);
+        // Name the cache after the exact compiled window so toggling
+        // npu_max_prompt_len/npu_min_response_len never recompiles or, worse,
+        // silently reuses a graph compiled for another window.
+        cache_dir = std::filesystem::path(cache_dir.string() + "_w" + std::to_string(compiled_prompt) + "x" +
+                                           std::to_string(compiled_response));
+        // NPU 3720 has two compute tiles but NPUW keeps single-tile baseline
+        // settings for it; npu_tiles>0 forces the driver's NPU_TILES value
+        // (benchmarking hook, same cache-key treatment as the windows).
+        if (spec.npu_tiles > 0) {
+          compile_props["NPU_TILES"] = spec.npu_tiles;
+          cache_dir = std::filesystem::path(cache_dir.string() + "_t" + std::to_string(spec.npu_tiles));
+        }
+        if (!spec.npu_prefill_hint.empty()) {
+          compile_props["NPUW_LLM_PREFILL_HINT"] = spec.npu_prefill_hint;
+          cache_dir = std::filesystem::path(cache_dir.string() + "_ph" + spec.npu_prefill_hint);
+        }
+        if (std::filesystem::create_directories(cache_dir, cache_ec) || !cache_ec) {
+          compile_props["NPUW_CACHE_DIR"] = cache_dir.string();
+        }
         compile_props["NPUW_LLM_MAX_PROMPT_LEN"] = compiled_prompt;
         compile_props["NPUW_LLM_MIN_RESPONSE_LEN"] = compiled_response;
         effective_context = static_cast<int>(compiled_prompt + compiled_response);
@@ -1077,8 +1163,10 @@ class OpenVinoBackend : public Backend {
       }
       error.clear();
       const bool is_npu = spec.device.find("NPU") != std::string::npos;
-      return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer), is_npu,
-                                            effective_context, compiled_prompt_limit, spec_tokens);
+      auto ovm = std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer),
+                                                is_npu, effective_context, compiled_prompt_limit, spec_tokens);
+      ovm->warmup();
+      return ovm;
     } catch (const std::exception& e) {
       error = std::string("load failed on ") + spec.device + ": " + e.what();
       return nullptr;

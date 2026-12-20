@@ -39,6 +39,14 @@ struct ModelSpec {
   // each row of the multi-token logits is verified greedily, so the setting
   // only takes effect for greedy generation on NPU. 0 disables it.
   int npu_spec_tokens{0};
+  // Force the driver's NPU_TILES compilation property. NPU 3720 has two
+  // compute tiles but NPUW keeps single-tile baseline settings for it;
+  // >0 forces that many tiles (benchmarking hook, own compile cache). 0
+  // keeps the NPUW default.
+  int npu_tiles{0};
+  // NPUW_LLM_PREFILL_HINT override: "STATIC" forces the static prefill graph
+  // (DYNAMIC + chunked is the driver default). Empty keeps the default.
+  std::string npu_prefill_hint;
 };
 
 struct GenerationParams {
