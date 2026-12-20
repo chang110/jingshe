@@ -19,6 +19,13 @@ struct ModelSpec {
   std::string device{"NPU"};
   std::string precision{"fp16"};
   int max_context{4096};
+  // NPUW LLM static KV windows. Zero selects the backend default for the
+  // detected NPU architecture; positive values are rounded up by NPUW to
+  // 64-token boundaries.
+  int npu_max_prompt_len{0};
+  int npu_min_response_len{0};
+  // NPU 3720 compiler dynamic quantization: -1 auto (off), 0 off, 1 on.
+  int npu_compiler_dq{-1};
 };
 
 struct GenerationParams {
@@ -49,6 +56,7 @@ struct GenerationParams {
   bool logprobs{false};
   int top_logprobs{0};
   int max_context{4096};
+  int max_prompt_length{0};  // optional, tighter than max_context for static NPUW prompt windows
   std::vector<int64_t> eos_token_ids;
 };
 
@@ -101,6 +109,10 @@ using TokenEventCallback = std::function<bool(const TokenEvent&)>;
 class Model {
  public:
   virtual ~Model() = default;
+  // Context envelope actually enforced by this runtime. Zero means unknown.
+  virtual int context_length() const { return 0; }
+  // Optional compiled prompt cap (NPUW static prompt window). Zero: max_context only.
+  virtual int max_prompt_length() const { return 0; }
   // Legacy text-only entry point. Returns false if the callback asked to stop.
   virtual bool generate(const std::string& prompt, const GenerationParams& params,
                         const TokenCallback& on_token) = 0;

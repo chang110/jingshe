@@ -63,7 +63,7 @@ The model package's `tokenizer_config.json` supplies `chat_template`, rendered t
 
 ### Backends
 
-- `engine/native.py`: loads the pybind11 `jingshe_kernel`, forwards model load/close/tokenizer, and `_NativeStream` calls C++ `generate_detailed` on a background thread. A thread-safe queue delivers `TokenEvent`s; the return value fills `GenerationResult`. The native callback polls a cancellation flag. Native context overflow becomes `ContextLengthError`; other native failures become `ModelInferenceError`. Metadata (template, EOS, max context) is read from the package, with explicit `max-context` taking precedence.
+- `engine/native.py`: loads the pybind11 `jingshe_kernel`, forwards model load/close/tokenizer, and `_NativeStream` calls C++ `generate_detailed` on a background thread. A thread-safe queue delivers `TokenEvent`s; the return value fills `GenerationResult`. The native callback polls a cancellation flag. Native context or prompt-window overflow becomes `ContextLengthError`; other native failures become `ModelInferenceError`. Metadata (template, EOS) is read from the package. Effective context is the smaller of configured `max-context` and the runtime-reported capacity, while prompts also have to fit the compiled prompt window.
 - `engine/openvino.py`: Python OpenVINO device probing and `compile_model`; `generate()` currently reports unsupported, so actual generation uses `native`.
 - `engine/mock.py`: deterministic in-process backend needing no device. It has character-level tokenization, detailed streaming with mock logprobs, chunking, and cancellation, used to exercise config, HTTP, queues, and metrics.
 

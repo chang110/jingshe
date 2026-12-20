@@ -42,6 +42,7 @@ struct PyGenerationParams {
   bool logprobs = false;
   int top_logprobs = 0;
   int max_context = 4096;
+  int max_prompt_length = 0;
   std::vector<int64_t> eos_token_ids;
 };
 
@@ -72,6 +73,7 @@ jingshe::GenerationParams to_cpp(const PyGenerationParams& p) {
   out.logprobs = p.logprobs;
   out.top_logprobs = p.top_logprobs;
   out.max_context = p.max_context;
+  out.max_prompt_length = p.max_prompt_length;
   out.eos_token_ids = p.eos_token_ids;
   return out;
 }
@@ -180,6 +182,10 @@ class PyModel {
 
   std::string detokenize(const std::vector<int64_t>& ids) { return model_->detokenize(ids); }
 
+  int context_length() const { return model_->context_length(); }
+
+  int max_prompt_length() const { return model_->max_prompt_length(); }
+
   void close() { model_->close(); }
 
  private:
@@ -199,11 +205,16 @@ class PyBackend {
   }
 
   // Throws std::runtime_error (RuntimeError in Python) when loading fails.
-  PyModel* load(const std::string& path, const std::string& alias, const std::string& device) {
+  PyModel* load(const std::string& path, const std::string& alias, const std::string& device, int max_context,
+                int npu_max_prompt_len, int npu_min_response_len, int npu_compiler_dq) {
     jingshe::ModelSpec spec;
     spec.path = path;
     spec.alias = alias;
     spec.device = device;
+    spec.max_context = max_context;
+    spec.npu_max_prompt_len = npu_max_prompt_len;
+    spec.npu_min_response_len = npu_min_response_len;
+    spec.npu_compiler_dq = npu_compiler_dq;
     std::string error;
     auto model = backend_->load(spec, error);
     if (!model) {
@@ -248,6 +259,7 @@ PYBIND11_MODULE(jingshe_kernel, m) {
       .def_readwrite("logprobs", &PyGenerationParams::logprobs)
       .def_readwrite("top_logprobs", &PyGenerationParams::top_logprobs)
       .def_readwrite("max_context", &PyGenerationParams::max_context)
+      .def_readwrite("max_prompt_length", &PyGenerationParams::max_prompt_length)
       .def_readwrite("eos_token_ids", &PyGenerationParams::eos_token_ids);
 
   py::class_<PyModel>(m, "Model")
@@ -255,12 +267,16 @@ PYBIND11_MODULE(jingshe_kernel, m) {
       .def("generate_detailed", &PyModel::generate_detailed)
       .def("tokenize", &PyModel::tokenize)
       .def("detokenize", &PyModel::detokenize)
+      .def("context_length", &PyModel::context_length)
+      .def("max_prompt_length", &PyModel::max_prompt_length)
       .def("close", &PyModel::close);
 
   py::class_<PyBackend>(m, "Backend")
       .def("name", &PyBackend::name)
       .def("available", &PyBackend::available)
-      .def("load", &PyBackend::load, py::return_value_policy::take_ownership);
+      .def("load", &PyBackend::load, py::arg("path"), py::arg("alias"), py::arg("device"), py::arg("max_context") = 4096,
+           py::arg("npu_max_prompt_len") = 0, py::arg("npu_min_response_len") = 0, py::arg("npu_compiler_dq") = -1,
+           py::return_value_policy::take_ownership);
 
   m.def("make_mock_backend", [] { return PyBackend(jingshe::make_mock_backend()); },
         py::return_value_policy::take_ownership);

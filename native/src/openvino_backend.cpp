@@ -27,6 +27,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -394,9 +395,13 @@ int sample_token(const float* raw, size_t n, const GenerationParams& p, const st
 
 class OpenVinoModel : public Model {
  public:
-  OpenVinoModel(ov::CompiledModel compiled, ov::CompiledModel tokenizer, ov::CompiledModel detokenizer, bool is_npu)
+  OpenVinoModel(ov::CompiledModel compiled, ov::CompiledModel tokenizer, ov::CompiledModel detokenizer, bool is_npu,
+                int context_length, int max_prompt_length)
       : compiled_(std::move(compiled)), tokenizer_(std::move(tokenizer)), detokenizer_(std::move(detokenizer)),
-        is_npu_(is_npu) {}
+        is_npu_(is_npu), context_length_(context_length), max_prompt_length_(max_prompt_length) {}
+
+  int context_length() const override { return context_length_; }
+  int max_prompt_length() const override { return max_prompt_length_; }
 
   std::vector<int64_t> tokenize(const std::string& text) {
     std::lock_guard<std::mutex> lock(tok_mutex_);
@@ -447,6 +452,13 @@ class OpenVinoModel : public Model {
       }
       const size_t prompt_tokens = ids.size();
       result.prompt_tokens = static_cast<int>(prompt_tokens);
+      if (params.max_prompt_length > 0 && static_cast<int>(prompt_tokens) > params.max_prompt_length) {
+        result.ok = false;
+        result.finish_reason = "error";
+        result.error = "prompt is " + std::to_string(prompt_tokens) + " tokens, exceeding max context prompt window " +
+                       std::to_string(params.max_prompt_length);
+        return result;
+      }
 
       int allowed = params.max_tokens;
       const int remaining = params.max_context > 0 ? params.max_context - static_cast<int>(prompt_tokens) : allowed;
@@ -613,6 +625,8 @@ class OpenVinoModel : public Model {
   ov::CompiledModel tokenizer_;
   ov::CompiledModel detokenizer_;
   bool is_npu_ = false;
+  int context_length_ = 4096;
+  int max_prompt_length_ = 0;
   bool closed_ = false;
   std::mutex infer_mutex_;
   std::mutex tok_mutex_;
@@ -647,6 +661,8 @@ class OpenVinoBackend : public Backend {
       const std::string dir = spec.path;
       auto model = core.read_model(dir + "/openvino_model.xml", dir + "/openvino_model.bin");
       ov::AnyMap compile_props;
+      int effective_context = spec.max_context > 0 ? spec.max_context : 4096;
+      int compiled_prompt_limit = 0;
       if (spec.device.find("NPU") != std::string::npos) {
         // NPU cannot compile the dynamic (?,?) IR directly ("Upper bounds are
         // not specified"); the official genai path compiles it as an NPUW LLM
@@ -677,8 +693,43 @@ class OpenVinoBackend : public Backend {
         compile_props["NPUW_LLM"] = std::string("YES");
         compile_props["NPUW_LLM_BATCH_DIM"] = batch_axis;
         compile_props["NPUW_LLM_SEQ_LEN_DIM"] = seq_axis;
-        compile_props["NPUW_LLM_MAX_PROMPT_LEN"] = uint32_t(1024);
-        compile_props["NPUW_LLM_MIN_RESPONSE_LEN"] = uint32_t(128);
+        if (spec.npu_max_prompt_len < 0 || spec.npu_min_response_len < 0 || spec.npu_compiler_dq < -1 ||
+            spec.npu_compiler_dq > 1) {
+          throw std::invalid_argument("invalid NPU LLM compilation settings");
+        }
+        // NPU 3720 (Meteor Lake) defaults to compiler dynamic quantization.
+        // On this INT8 IR that path is ~3x slower per decode step than FP16
+        // compute, with identical logits. Other architectures keep their
+        // driver default; callers can tune the static KV windows explicitly
+        // or force compiler dynamic quantization on/off for benchmarking.
+        std::string arch;
+        try {
+          arch = core.get_property(spec.device, "DEVICE_ARCHITECTURE").as<std::string>();
+        } catch (const std::exception&) {
+          // Composite/virtual devices may not expose an architecture.
+        }
+        const bool legacy_npu = arch == "3720";
+        if (spec.npu_compiler_dq == 1) {
+          compile_props["NPU_COMPILER_DYNAMIC_QUANTIZATION"] = std::string("YES");
+        } else if (spec.npu_compiler_dq == 0 || legacy_npu) {
+          compile_props["NPU_COMPILER_DYNAMIC_QUANTIZATION"] = std::string("NO");
+        }
+        // These windows are compile-time constants for the NPUW LLM graph;
+        // neither genai's token-level attention hint nor PYRAMID generated a
+        // faster graph here. NPUW rounds both dimensions up to 64.
+        const uint32_t default_prompt = legacy_npu ? 512 : 1024;
+        const uint32_t default_response = legacy_npu ? 64 : 128;
+        const uint32_t prompt_len =
+            spec.npu_max_prompt_len > 0 ? static_cast<uint32_t>(spec.npu_max_prompt_len) : default_prompt;
+        const uint32_t response_len =
+            spec.npu_min_response_len > 0 ? static_cast<uint32_t>(spec.npu_min_response_len) : default_response;
+        const auto align64 = [](uint32_t value) { return ((value + 63u) / 64u) * 64u; };
+        const uint32_t compiled_prompt = align64(prompt_len);
+        const uint32_t compiled_response = align64(response_len);
+        compile_props["NPUW_LLM_MAX_PROMPT_LEN"] = compiled_prompt;
+        compile_props["NPUW_LLM_MIN_RESPONSE_LEN"] = compiled_response;
+        effective_context = static_cast<int>(compiled_prompt + compiled_response);
+        compiled_prompt_limit = static_cast<int>(compiled_prompt);
       }
       auto compiled = core.compile_model(model, spec.device, compile_props);
       ov::CompiledModel tokenizer;
@@ -693,7 +744,8 @@ class OpenVinoBackend : public Backend {
       }
       error.clear();
       const bool is_npu = spec.device.find("NPU") != std::string::npos;
-      return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer), is_npu);
+      return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer), is_npu,
+                                            effective_context, compiled_prompt_limit);
     } catch (const std::exception& e) {
       error = std::string("load failed on ") + spec.device + ": " + e.what();
       return nullptr;

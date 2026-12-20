@@ -229,6 +229,7 @@ class _NativeStream(GenerationStream):
     def _kernel_params(self):
         gp = _to_cpp_params(self._params)
         gp.max_context = self._model.max_context
+        gp.max_prompt_length = self._model.max_prompt_tokens
         gp.eos_token_ids = list(self._model.eos_token_ids)
         return gp
 
@@ -241,6 +242,7 @@ class NativeModel(LoadedModel):
         self._py = py_model
         meta = metadata or {}
         self.max_context = int(meta.get("max_context", 4096))
+        self.max_prompt_tokens = int(meta.get("max_prompt_tokens", 0))
         self.eos_token_ids: tuple[int, ...] = tuple(meta.get("eos_token_ids", ()))
         self.chat_template: str = str(meta.get("chat_template", ""))
         self.model_type: str = str(meta.get("model_type", ""))
@@ -289,14 +291,27 @@ class NativeBackend(Backend):
         if _kernel is None:
             raise ModelLoadError("jingshe_kernel module not built (see native/CMakeLists.txt)")
         try:
-            py_model = self._get_cpp_backend().load(config.model, config.name, config.device)
+            py_model = self._get_cpp_backend().load(
+                config.model,
+                config.name,
+                config.device,
+                max_context=config.max_context,
+                npu_max_prompt_len=config.npu_max_prompt_len or 0,
+                npu_min_response_len=config.npu_min_response_len or 0,
+                npu_compiler_dq=-1 if config.npu_compiler_dq is None else int(config.npu_compiler_dq),
+            )
         except Exception as exc:  # noqa: BLE001
             raise ModelLoadError(f"model '{config.name}': {exc}") from exc
         meta = read_model_metadata(config.model)
-        # Explicit service configuration wins over package metadata.
-        if config.max_context:
-            meta["max_context"] = config.max_context
-        model = NativeModel(config.name, config.device, py_model, meta)
-        if config.max_context:
-            model.max_context = config.max_context
-        return model
+        # Explicit configuration wins over package metadata, but the runtime's
+        # compiled context envelope (e.g. NPUW's static KV windows) is a hard
+        # upper bound. Report that effective limit through /metrics and use it
+        # to bound generation before the driver can fail on overflow.
+        limit = config.max_context
+        runtime_limit = int(py_model.context_length()) if hasattr(py_model, "context_length") else 0
+        if runtime_limit > 0:
+            limit = min(limit, runtime_limit)
+        meta["max_context"] = limit
+        prompt_limit = int(py_model.max_prompt_length()) if hasattr(py_model, "max_prompt_length") else 0
+        meta["max_prompt_tokens"] = min(limit, prompt_limit) if prompt_limit > 0 else limit
+        return NativeModel(config.name, config.device, py_model, meta)

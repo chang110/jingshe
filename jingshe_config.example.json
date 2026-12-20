@@ -10,6 +10,9 @@
       "device": "NPU",
       "precision": "int4",
       "max-context": 8192,
+      "npu-max-prompt-len": null,
+      "npu-min-response-len": null,
+      "npu-compiler-dq": null,
       "max-num-seqs": 1,
       "max-queue": 32,
       "queue-timeout-ms": 30000

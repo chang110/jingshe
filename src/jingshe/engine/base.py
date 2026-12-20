@@ -44,6 +44,7 @@ class GenerationParams:
     smoothing_curve: float = 1.0
     logprobs: bool = False
     top_logprobs: int = 0
+    max_prompt_tokens: int = 0
 
 
 @dataclass

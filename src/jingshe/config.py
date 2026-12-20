@@ -22,6 +22,25 @@ class ModelConfig(BaseModel):
     max_num_seqs: int = Field(default=1, alias="max-num-seqs", ge=1, le=64)
     max_queue: int = Field(default=0, alias="max-queue", ge=0, le=4096)
     queue_timeout_ms: int = Field(default=30_000, alias="queue-timeout-ms", ge=0, le=86_400_000)
+    npu_max_prompt_len: int | None = Field(
+        default=None,
+        alias="npu-max-prompt-len",
+        ge=64,
+        le=1_000_000,
+        description="NPUW static prompt window; defaults to 512 on NPU 3720 and 1024 elsewhere.",
+    )
+    npu_min_response_len: int | None = Field(
+        default=None,
+        alias="npu-min-response-len",
+        ge=64,
+        le=1_000_000,
+        description="NPUW static response window; defaults to 64 on NPU 3720 and 128 elsewhere.",
+    )
+    npu_compiler_dq: bool | None = Field(
+        default=None,
+        alias="npu-compiler-dq",
+        description="Force compiler dynamic quantization; auto disables it on NPU 3720 for INT8 IRs.",
+    )
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 

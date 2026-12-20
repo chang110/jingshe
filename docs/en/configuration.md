@@ -21,7 +21,10 @@ The configuration is a UTF-8 JSON file validated by Pydantic; unknown fields are
 | `backend` | `"native"` | `native` (C++ kernel, production generation path), `openvino` (Python probe/compile only), or `mock` |
 | `device` | `"NPU"` | OpenVINO device such as `CPU`, `GPU`, `AUTO`, `MULTI:CPU,GPU`; `NPU` enables the NPUW LLM compile properties |
 | `precision` | `"fp16"` | `fp16`, `fp32`, `int8`, or `int4`; configuration metadata |
-| `max-context` | `4096` | `1..1000000`; after loading, `native` uses this as the context limit and rejects overlong prompts |
+| `max-context` | `4096` | `1..1000000`; requested context limit. `native` uses the smaller of this and the runtime limit, and rejects prompts beyond the effective context. The default NPU static window is only 576; see [Backends](backends.md) |
+| `npu-max-prompt-len` | `null` | `null` or `64..1000000`; NPUW static prompt window, rounded up to a multiple of 64. `null` selects 512 on NPU 3720 and 1024 elsewhere. NPU only |
+| `npu-min-response-len` | `null` | `null` or `64..1000000`; NPUW static response window, rounded up to a multiple of 64. `null` selects 64 on NPU 3720 and 128 elsewhere. NPU only |
+| `npu-compiler-dq` | `null` | `null`, `true`, or `false`; compiler dynamic quantization. `null` disables it automatically on NPU 3720 and keeps the driver default elsewhere; booleans force the setting. NPU only |
 | `device-id` | `0` | Reserved device index |
 | `max-num-seqs` | `1` | `1..64`; maximum concurrent generations (execution slots) for this model |
 | `max-queue` | `0` | `0..4096`; maximum **waiting** requests, `0` means unbounded. Full queues return 429 `queue_full` |

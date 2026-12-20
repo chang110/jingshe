@@ -21,7 +21,10 @@
 | `backend` | `"native"` | `native`（C++ 内核，生产生成路径）、`openvino`（Python 探测/编译，不能生成）、`mock` |
 | `device` | `"NPU"` | OpenVINO 设备串，例如 `CPU`、`GPU`、`AUTO`、`MULTI:CPU,GPU`；`NPU` 走 NPUW LLM 编译属性 |
 | `precision` | `"fp16"` | `fp16` / `fp32` / `int8` / `int4`，配置元数据 |
-| `max-context` | `4096` | `1..1000000`。`native` 加载模型后以该值为上下文上限，截断/拒绝超出上下文的请求 |
+| `max-context` | `4096` | `1..1000000`。请求的上下文上限；`native` 取它与运行时约束的较小值，截断/拒绝超出有效上下文的请求。NPU 默认静态窗口只有 576，详见[后端](backends.md) |
+| `npu-max-prompt-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 prompt 窗口；向上对齐到 64。`null` 时 NPU 3720 用 512、其它用 1024。仅 NPU |
+| `npu-min-response-len` | `null` | `null` 或 `64..1000000`。NPUW 静态 response 窗口；向上对齐到 64。`null` 时 NPU 3720 用 64、其它用 128。仅 NPU |
+| `npu-compiler-dq` | `null` | `null` / `true` / `false`。编译器动态量化：`null` 在 NPU 3720 自动关闭、其它沿用驱动默认；布尔值显式强制。仅 NPU |
 | `device-id` | `0` | 保留的设备编号字段 |
 | `max-num-seqs` | `1` | `1..64`，该模型同时生成的最大请求数（执行槽位） |
 | `max-queue` | `0` | `0..4096`，**等待中**请求上限；`0` 表示不限。满时返回 429 `queue_full` |

@@ -63,7 +63,7 @@ engine/base.py ── Backend / LoadedModel / GenerationStream 契约、Generati
 
 ### 后端
 
-- `engine/native.py`：加载 pybind11 扩展 `jingshe_kernel`，转发模型加载/关闭与 tokenizer；`_NativeStream` 在后台线程调用 C++ `generate_detailed`，经线程安全队列向生成器交付 `TokenEvent`，结束后用返回值填充 `GenerationResult`。取消标志由回调轮询，遇到原生上下文超限转成 `ContextLengthError`，其它原生错误转成 `ModelInferenceError`。读取模型元数据（模板、EOS、上下文上限），但显式 `max-context` 优先。
+- `engine/native.py`：加载 pybind11 扩展 `jingshe_kernel`，转发模型加载/关闭与 tokenizer；`_NativeStream` 在后台线程调用 C++ `generate_detailed`，经线程安全队列向生成器交付 `TokenEvent`，结束后用返回值填充 `GenerationResult`。取消标志由回调轮询，遇到原生上下文或 prompt 窗口超限转成 `ContextLengthError`，其它原生错误转成 `ModelInferenceError`。读取模型元数据（模板、EOS）；有效上下文取配置 `max-context` 与内核报告容量的较小值，提示另受内核编译的 prompt 窗口约束。
 - `engine/openvino.py`：Python OpenVINO 设备探测与 `compile_model` 封装；当前 `generate()` 明确报不支持，真实生成走 `native`。
 - `engine/mock.py`：确定性后端，不需设备；支持字符级 tokenizer、详细流式 mock logprobs、分片与取消，用于配置、HTTP、队列和指标测试。
 

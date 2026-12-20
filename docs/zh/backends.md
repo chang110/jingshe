@@ -36,7 +36,7 @@ C++ 侧 [backend.h](../../native/include/jingshe/backend.h) 是对应契约：`M
 
 [engine/native.py](../../src/jingshe/engine/native.py) 加载 pybind11 扩展模块 `jingshe_kernel`。它先从普通导入路径尝试，再把仓库的 `native/build/py/Release` 加入 `sys.path`；导入前设置 OpenVINO DLL 搜索目录，并尽量按 `OPENVINO_TOKENIZERS_PATH_GENAI` 约定登记 `openvino_tokenizers` 扩展库。
 
-`NativeBackend.load` 调用 C++ `make_openvino_backend().load(path, alias, device)`，读取相邻 `config.json` / `generation_config.json` / `tokenizer_config.json` 得到 `chat_template`、EOS token id、`max_position_embeddings` 和 `model_type`。配置中的 `max-context` 始终覆盖元数据上限。
+`NativeBackend.load` 调用 C++ `make_openvino_backend().load(...)`，把设备、`max-context` 及可选的 NPU 编译设置交给内核，并读取相邻 `config.json` / `generation_config.json` / `tokenizer_config.json` 得到 `chat_template`、EOS token id、`max_position_embeddings` 和 `model_type`。非 NPU 设备以配置的 `max-context` 为上限；NPU 的实际上下文是内核编译出的静态窗口总容量，有效上限为它与 `max-context` 的较小值。`NativeModel.max_context`、`/metrics` 的 `jingshe_max_context_tokens` 和前检查均使用这个有效值，不会把小于配置值的运行时约束报告成 4096。
 
 `NativeModel.stream_detailed()` 启动后台线程调用 C++ `generate_detailed`。回调在每次 token 时重新取得 GIL、组装事件并放进线程队列；Python 生成器从队列取出。取消调用 `stream.cancel()` 设置标志，C++ 回调观察到后返回 false 并停止。迭代结束读取详情字典填充 `GenerationResult`；`ok=false` 且错误包含 `exceeding max context` 转 `ContextLengthError`，其余原生失败转 `ModelInferenceError`。`tokenize` / `detokenize` 转发到 C++ 的 CPU 编译 IR。
 
@@ -51,11 +51,14 @@ C++ 侧 [backend.h](../../native/include/jingshe/backend.h) 是对应契约：`M
 ### 原生生成语义
 
 - 每个请求新建 `InferRequest` 与该请求专属 KV。第一步送入整个已 tokenize 的提示，其后每步送一个新 token 和对应绝对位置；在 NPU 上 `attention_mask` 长度为已有 KV 加当前 token（全 1），在其它设备只给当前步 `seq_len` 个 1。
-- `max_context` 由显式配置与内核约束共同决定允许的输出量：提示 token 数 ≥ `max_context` 直接报上下文超限；`max_tokens` 还受剩余上下文限制。达到 token 上限/剩余上下文时为 `finish_reason="length"`，遇到请求配置的 `eos_token_ids` 为 `stop`，取消为 `cancelled`，异常为 `error`。
-- 生成为同步逐步 `infer()`（每请求一个共享 `compiled_` 创建的请求；模型内部有互斥保护）；没有 continuous batching、投机解码或跨请求 GPU/NPU 批处理。本机 NPU 曾观察到约数秒/token 的同步延迟，不能按 GPU 吞吐估算。
+- 生成允许的输出量由有效上下文决定：提示 token 数超过上限直接报上下文超限；`max_tokens` 还受剩余上下文限制。达到 token 上限/剩余上下文时为 `finish_reason="length"`，遇到请求配置的 `eos_token_ids` 为 `stop`，取消为 `cancelled`，异常为 `error`。NPU 还单独检查编译期 prompt 窗口：提示 token 数超过该窗口（即使尚未超过总上下文）时，内核在建立 KV／调用推理前返回超限，Python 映射为 `ContextLengthError`。
+- 生成为同步逐步 `infer()`（每请求一个共享 `compiled_` 创建的请求；模型内部有互斥保护）；没有 continuous batching、投机解码或跨请求 GPU/NPU 批处理。本机采用自动 NPU 调优后实测后续 decode 步约 1.0–1.1 秒/token（短提示、贪心生成；首个输出还须计入 prefill）；仍远低于 GPU 吞吐，且不能把该数字外推到其它模型或负载。
 - 每步对完整已生成 id 序列 detokenize，仅发出相对上次稳定输出的新增后缀；尾部可能不完整的 UTF-8（U+FFFD）会暂缓直到后续 token 补齐。EOS token 本身不进入正文。
 - prefill 时间计第一步推理，decode 时间从首步后到结束，TTFT 从进入生成到首个事件完成；报告 token 数是内核真实计数。
-- NPU 路径不直接编译动态 `(?,?)` IR：当设备字符串含 `NPU` 时设置 `NPU_USE_NPUW=YES`、`NPUW_LLM=YES`、从 rank-4 `ReadValue` 状态推导 batch/seq 轴（本机 `[?,8,0,128]` → batch 0、seq 2），设 `NPUW_LLM_MAX_PROMPT_LEN=1024`、`NPUW_LLM_MIN_RESPONSE_LEN=128`，再 `compile_model`。其它设备不附加这些属性，仍采用原始动态输入。
+- NPU 路径不直接编译动态 `(?,?)` IR：当设备字符串含 `NPU` 时设置 `NPU_USE_NPUW=YES`、`NPUW_LLM=YES`，从 rank-4 `ReadValue` 状态推导 batch/seq 轴（本机 `[?,8,0,128]` → batch 0、seq 2），再设置静态 KV 窗口并 `compile_model`。其它设备不附加这些属性，仍采用原始动态输入。
+- 静态窗口由 `npu-max-prompt-len`、`npu-min-response-len` 控制；未设置时按设备 `DEVICE_ARCHITECTURE` 选择默认值：`3720`（Meteor Lake）为 prompt 512／response 64，其它或未知架构为 1024／128。正数由内核向上对齐到 64 的倍数，实际有效上下文为两者之和（默认 576，而不是 4096）。窗口过小会限制能接收的提示或继续生成的长度；调小只降低静态 KV／状态开销，并不保证推理速度线性提升。
+- `npu-compiler-dq` 控制编译器动态量化。`null`（auto）在 `3720` 上设 `NPU_COMPILER_DYNAMIC_QUANTIZATION=NO`，其他架构不设置、沿用驱动默认；`true`／`false` 可显式强制开启／关闭（其它 NPU 也可手动关闭）。这些编译属性仅作用于 NPU。
+- 本地 `Qwen3-1.7B-int8-ov`、同一 NPU、greedy 8 个输出 token 的受控对照：强制动态量化开启并沿用旧 1024／128 窗口时，首个请求 50.6364 秒；关闭动态量化、保持旧窗口时 10.3006 秒；采用自动 512／64 时首个请求 9.1998 秒、第二次 8.8192 秒（约 5.5–5.7 倍）。这是该模型／机器／生成设置下的实测，不是所有 NPU 或工作负载的保证；其它模型精度和更长的负载需要重新测量。
 
 ### 采样与 logprobs
 
