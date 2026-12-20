@@ -213,6 +213,7 @@ class _NativeStream(GenerationStream):
             prefill_ms=float(raw.get("prefill_ms", 0.0)),
             decode_ms=float(raw.get("decode_ms", 0.0)),
             ttft_ms=float(raw.get("ttft_ms", 0.0)),
+            profile={str(k): float(v) for k, v in raw.get("profile", {}).items()},
         )
         if self._cancel.is_set():
             self.result.cancelled = True

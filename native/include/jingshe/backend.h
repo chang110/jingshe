@@ -63,6 +63,26 @@ struct TokenEvent {
   std::vector<std::pair<int64_t, float>> top_logprobs;
 };
 
+// Host-observed time spent in each part of a native generation. These are
+// wall-clock durations, not CPU-time or hardware counters. `prefill_infer_ms`
+// and `decode_infer_ms` cover only InferRequest::infer; sampling, detokenizing
+// and the Python callback are reported separately.
+struct GenerationProfile {
+  double lock_ms{0.0};
+  double tokenize_ms{0.0};
+  double request_create_ms{0.0};
+  double baseline_detokenize_ms{0.0};
+  double input_prepare_ms{0.0};
+  double input_set_ms{0.0};
+  double prefill_infer_ms{0.0};
+  double decode_infer_ms{0.0};
+  double output_ms{0.0};
+  double sample_ms{0.0};
+  double detokenize_ms{0.0};
+  double callback_ms{0.0};
+  double wall_ms{0.0};
+};
+
 struct GenerationResult {
   bool ok{true};
   bool cancelled{false};
@@ -73,6 +93,7 @@ struct GenerationResult {
   double prefill_ms{0.0};
   double decode_ms{0.0};
   double ttft_ms{0.0};
+  GenerationProfile profile{};
 };
 
 using TokenEventCallback = std::function<bool(const TokenEvent&)>;

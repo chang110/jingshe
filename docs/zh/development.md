@@ -63,6 +63,20 @@ cmake --build native/build --config Release --parallel 8
 - 原生验证分三层：编译绑定并跑 `tests/test_kernel.py` 的 mock 契约；在真实设备上运行可选的流式回归及受控 HTTP/流式样本；对 basalt 采样数值做独立前向/对照。`cmake --build ... --config Release` 只证明可编译；自动化套件默认不加载真实 NPU IR，可选回归也只覆盖提示前缀剥离，没有把当前 C++ 采样链在真机逐 token 对照 basalt。做发布验证时应重新做真机冒烟并单独报告结果，不能从 pytest 通过外推。
 - `native/build/` 与本地验证产物在 `.gitignore` 中；临时脚本/日志不要提交。
 
+## 原生性能剖析
+
+`scripts/profile_native.py` 直接使用 `NativeBackend` 和真实聊天模板，不创建 HTTP 服务，也不使用 mock 数字。显式选择设备、固定种子与请求参数，重复运行同一协议：
+
+```powershell
+.venv\Scripts\python.exe scripts\profile_native.py `
+  --model models\Qwen3-1.7B-int8-ov --device NPU `
+  --runs 3 --max-tokens 12 --temperature 0 --json > .tmp-run\profile.json
+```
+
+每次运行的 `stream.result.profile` 给出原生内核的 host wall-clock 分解（毫秒）：`lock_ms`（等同一模型推理锁）、`tokenize_ms`、`request_create_ms`、`baseline_detokenize_ms`、`input_prepare_ms`、`input_set_ms`、`prefill_infer_ms`（仅首次 `req.infer()`）、`decode_infer_ms`（其余 `req.infer()` 之和）、`output_ms`、`sample_ms`、`detokenize_ms`、`callback_ms` 与 `wall_ms`。`wall_ms` 从进入原生生成开始；脚本的 `outer_ms` 还包含 Python 流线程、队列交接及原生返回值的构建，`unaccounted_in_profile_ms = wall_ms - 各阶段之和` 是未归入阶段的残余开销（计时本身、循环控制、EOS/字符串检查等）。`prefill_ms`、`decode_ms`、`ttft_ms` 保持原有 API 口径：其中 `decode_ms` 包含首 token 之后的推理、采样、解码与回调，并非纯 NPU 时间。
+
+这些数字不是硬件计数器、CPU 线程时间或算子级 profile，不能证明驱动内部如何执行。不同机器、编译缓存、提示长度、生成长度与并发都会改变结果；必须用相同模型、提示、参数和已预热进程比较改动，并保留原始输出。该脚本和 `tests/test_engine.py` 的契约用例不替代真实设备回归。
+
 ## `doctor` 排障
 
 ```powershell

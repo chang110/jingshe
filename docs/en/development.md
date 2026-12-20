@@ -63,6 +63,20 @@ cmake --build native/build --config Release --parallel 8
 - Native validation has three levels: compile the binding and run the mock contract in `tests/test_kernel.py`; run the opt-in streaming regression and controlled HTTP/streaming samples on real hardware; compare sampling against basalt's independent forward numerics. `cmake --build ... --config Release` only establishes that the extension compiles. The automated suite does not load a real NPU IR by default, and the opt-in regression only covers prompt-prefix removal; the current C++ sampler has not been token-for-token compared with basalt on hardware. A release check should repeat controlled hardware smoke runs and report them separately, never infer them from pytest.
 - `native/build/` and local verification outputs are gitignored; keep temporary scripts/logs out of commits.
 
+## Native performance profiling
+
+`scripts/profile_native.py` uses `NativeBackend` and the real chat template directly, without an HTTP server or mock numbers. Select the device explicitly, fix the seed and request parameters, and repeat the same protocol:
+
+```powershell
+.venv\Scripts\python.exe scripts/profile_native.py `
+  --model models\Qwen3-1.7B-int8-ov --device NPU `
+  --runs 3 --max-tokens 12 --temperature 0 --json > .tmp-run\profile.json
+```
+
+For each run, `stream.result.profile` breaks down host wall-clock time in milliseconds inside the native kernel: `lock_ms` (waiting for the per-model inference lock), `tokenize_ms`, `request_create_ms`, `baseline_detokenize_ms`, `input_prepare_ms`, `input_set_ms`, `prefill_infer_ms` (only the first `req.infer()`), `decode_infer_ms` (sum of subsequent `req.infer()` calls), `output_ms`, `sample_ms`, `detokenize_ms`, `callback_ms`, and `wall_ms`. `wall_ms` starts at native generation entry; the script's `outer_ms` also includes Python stream-thread and queue handoff plus construction of the native return value, and `unaccounted_in_profile_ms = wall_ms - sum(phases)` is residual overhead such as clock calls, loop control, and EOS/string checks. `prefill_ms`, `decode_ms`, and `ttft_ms` keep their existing API definitions: `decode_ms` includes inference, sampling, detokenization, and callbacks after the first token rather than pure NPU time.
+
+These are not hardware counters, CPU-thread time, or an operator-level profile, and do not establish what happens inside the driver. Machine, compile cache, prompt length, generation length, and concurrency affect the numbers. Compare a change only under the same model, prompt, parameters, and warmed process, retaining the raw output. The script and the contract case in `tests/test_engine.py` do not replace a real-device regression.
+
 ## `doctor` troubleshooting
 
 ```powershell

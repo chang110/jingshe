@@ -427,10 +427,18 @@ class OpenVinoModel : public Model {
   GenerationResult generate_detailed(const std::string& prompt, const GenerationParams& params,
                                      const TokenEventCallback& on_token) override {
     GenerationResult result;
+    auto& profile = result.profile;
     const auto started = Clock::now();
+    const auto lap = [](double& bucket, Clock::time_point since) { bucket += elapsed_ms(since); };
     try {
-      std::lock_guard<std::mutex> infer_lock(infer_mutex_);
+      std::unique_lock<std::mutex> infer_lock(infer_mutex_, std::defer_lock);
+      auto phase = Clock::now();
+      infer_lock.lock();
+      lap(profile.lock_ms, phase);
+
+      phase = Clock::now();
       std::vector<int64_t> ids = tokenize(prompt);
+      lap(profile.tokenize_ms, phase);
       if (ids.empty()) {
         result.ok = false;
         result.finish_reason = "error";
@@ -467,11 +475,15 @@ class OpenVinoModel : public Model {
       }
 
       // --- fresh InferRequest: owns an independent KV cache state ---
+      phase = Clock::now();
       ov::InferRequest req = compiled_.create_infer_request();
+      lap(profile.request_create_ms, phase);
       // The detokenizer decodes the complete token sequence, including the
       // prompt. Seed `emitted` with that baseline so the first event carries
       // only generated text, never the prompt.
+      phase = Clock::now();
       std::string emitted = detokenize_locked(ids);
+      lap(profile.baseline_detokenize_ms, phase);
       bool first_token = true;
       Clock::time_point after_prefill;
       result.finish_reason = "length";
@@ -483,6 +495,7 @@ class OpenVinoModel : public Model {
         // past plus the current token. The CPU/GPU dynamic graph only needs the
         // current step's seq_len entries.
         const size_t mask_len = is_npu_ ? position + 1 : seq_len;
+        phase = Clock::now();
         ov::Tensor in_ids(ov::element::i64, {1, seq_len});
         ov::Tensor in_mask(ov::element::i64, {1, mask_len});
         ov::Tensor in_pos(ov::element::i64, {1, seq_len});
@@ -496,25 +509,37 @@ class OpenVinoModel : public Model {
           idp[i] = ids[ids.size() - seq_len + i];
         }
         beam.data<int32_t>()[0] = 0;
+        lap(profile.input_prepare_ms, phase);
+
+        phase = Clock::now();
         req.set_tensor(compiled_.inputs()[0], in_ids);
         req.set_tensor(compiled_.inputs()[1], in_mask);
         req.set_tensor(compiled_.inputs()[2], in_pos);
         if (compiled_.inputs().size() > 3) req.set_tensor(compiled_.inputs()[3], beam);
+        lap(profile.input_set_ms, phase);
 
-        const auto infer_started = Clock::now();
+        phase = Clock::now();
         req.infer();
+        const double infer_ms = elapsed_ms(phase);
         if (first_token) {
-          result.prefill_ms = elapsed_ms(infer_started);
+          result.prefill_ms = infer_ms;
+          profile.prefill_infer_ms += infer_ms;
           after_prefill = Clock::now();
+        } else {
+          profile.decode_infer_ms += infer_ms;
         }
 
+        phase = Clock::now();
         ov::Tensor logits_out = req.get_tensor(compiled_.outputs()[0]);
         const float* logits = logits_out.data<float>();
         const size_t vocab = logits_out.get_size();
+        lap(profile.output_ms, phase);
+        phase = Clock::now();
         float picked_lp = 0.0f;
         std::vector<std::pair<int64_t, float>> top;
         const uint64_t counter = static_cast<uint64_t>(result.completion_tokens);
         const int64_t next = sample_token(logits, vocab, params, ids, counter, seed, params.logprobs, picked_lp, top);
+        lap(profile.sample_ms, phase);
         ids.push_back(next);
         ++result.completion_tokens;
         if (std::find(eos.begin(), eos.end(), next) != eos.end()) {
@@ -525,7 +550,9 @@ class OpenVinoModel : public Model {
         // Detokenize the full sequence and emit only the stable incremental
         // suffix. A trailing U+FFFD may be an incomplete UTF-8 byte sequence
         // split across tokens: hold it back until a later token completes it.
+        phase = Clock::now();
         const std::string text = detokenize_locked(ids);
+        lap(profile.detokenize_ms, phase);
         size_t stable = text.size();
         while (stable >= 3 && static_cast<unsigned char>(text[stable - 3]) == 0xEF &&
                static_cast<unsigned char>(text[stable - 2]) == 0xBF &&
@@ -544,13 +571,17 @@ class OpenVinoModel : public Model {
           result.ttft_ms = elapsed_ms(started);
           first_token = false;
         }
-        if (!on_token(event)) {
+        phase = Clock::now();
+        const bool keep_going = on_token(event);
+        lap(profile.callback_ms, phase);
+        if (!keep_going) {
           result.cancelled = true;
           result.finish_reason = "cancelled";
           break;
         }
       }
       result.decode_ms = result.prefill_ms > 0.0 ? elapsed_ms(after_prefill) : 0.0;
+      profile.wall_ms = elapsed_ms(started);
       return result;
     } catch (const std::exception& e) {
       result.ok = false;

@@ -68,6 +68,8 @@ class GenerationResult:
     decode_ms: float = 0.0
     ttft_ms: float = 0.0
     cached_tokens: int = 0
+    # Native-only host wall-clock breakdown; empty for backends that do not report it.
+    profile: dict[str, float] = field(default_factory=dict)
 
 
 class GenerationStream:

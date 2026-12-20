@@ -157,6 +157,22 @@ class PyModel {
     out["prefill_ms"] = result.prefill_ms;
     out["decode_ms"] = result.decode_ms;
     out["ttft_ms"] = result.ttft_ms;
+    const auto& p = result.profile;
+    py::dict profile;
+    profile["lock_ms"] = p.lock_ms;
+    profile["tokenize_ms"] = p.tokenize_ms;
+    profile["request_create_ms"] = p.request_create_ms;
+    profile["baseline_detokenize_ms"] = p.baseline_detokenize_ms;
+    profile["input_prepare_ms"] = p.input_prepare_ms;
+    profile["input_set_ms"] = p.input_set_ms;
+    profile["prefill_infer_ms"] = p.prefill_infer_ms;
+    profile["decode_infer_ms"] = p.decode_infer_ms;
+    profile["output_ms"] = p.output_ms;
+    profile["sample_ms"] = p.sample_ms;
+    profile["detokenize_ms"] = p.detokenize_ms;
+    profile["callback_ms"] = p.callback_ms;
+    profile["wall_ms"] = p.wall_ms;
+    out["profile"] = profile;
     return out;
   }
 
