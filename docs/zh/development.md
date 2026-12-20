@@ -19,7 +19,7 @@ uv pip install -e ".[dev,openvino]"           # 另装 Python OpenVINO（探测/
 .venv\Scripts\python.exe -m pytest tests/test_basalt_features.py -q
 ```
 
-当前套件 25 个用例，不需要 NPU：
+当前套件收集 26 个用例，默认不需要 NPU：
 
 | 文件 | 覆盖 |
 | --- | --- |
@@ -27,9 +27,18 @@ uv pip install -e ".[dev,openvino]"           # 另装 Python OpenVINO（探测/
 | `tests/test_engine.py` | mock 生成/流式、未知模型、重复别名、`health()` 不加载 |
 | `tests/test_api.py` | 健康/模型列表、聊天非流式与 SSE、404、鉴权 |
 | `tests/test_basalt_features.py` | 跨片段 stop、thinking 分流、工具调用解析、自定义模板、优先级与门控超时/满队/暂停/租约、采样参数/logprobs/usage/metrics、Anthropic 与 Completions、暂停/唤醒/休眠/加载/卸载生命周期、忙卸载拒绝 |
-| `tests/test_kernel.py` | pybind11 mock 后端契约；扩展未构建时跳过 |
+| `tests/test_kernel.py` | pybind11 mock 后端契约；可选真实设备回归（验证流式正文不包含 prompt 前缀）；扩展未构建或未设置环境变量时跳过 |
 
 `fastapi.testclient` 在新版 `httpx` 下会有上游 `StarletteDeprecationWarning`，与项目代码无关。单元测试用 `backend: "mock"`，证明 HTTP/队列/解析/指标链路，不等于真实模型推理或采样数值已经验证。
+
+真实设备回归默认跳过。已有可用的 OpenVINO IR 与 NPU 时，可显式运行它（会编译模型并生成两个贪心 token，耗时取决于设备）：
+
+```powershell
+$env:JINGSHE_REAL_NPU_MODEL = "models/Qwen3-1.7B-int8-ov"
+.venv\Scripts\python.exe -m pytest tests/test_kernel.py -q
+```
+
+`JINGSHE_REAL_NPU_DEVICE` 可覆盖默认的 `NPU`。该用例只检查小型受控样本的流式前缀回归，不是采样数值等价性或性能基准。
 
 ## 原生内核
 
@@ -51,7 +60,7 @@ cmake --build native/build --config Release --parallel 8
 - C++20。`JINGSHE_WITH_PYTHON=ON` 时 `pybind11_add_module` 产生 `jingshe_kernel*.pyd`（通常在 `native/build/py/Release/`，取决于生成器是否多配置）；否则静态库 `libjingshe_kernel.a` / `.lib`。
 - 没找到 OpenVINO 或没开 `JINGSHE_WITH_OPENVINO` 时仅编译 mock 后端并打印 `OpenVINO kernel: disabled (...)`；这允许没有 NPU 的纯 Python 开发环境构建扩展。
 - `engine/native.py` 会把仓库的 `native/build/py/Release` 加入导入路径；其它构建目录可通过 `PYTHONPATH` 或把 `.pyd` 放到可导入位置。
-- 原生验证分三层：编译绑定并跑 `tests/test_kernel.py` 的 mock 契约；在真实设备上由手工/受控脚本跑 `native` 后端；对 basalt 采样数值做独立前向/对照。本次采样链修正和 `cmake --build ... --config Release` 已验证可编译，但自动化套件不会加载真实 NPU IR，也没有把当前 C++ 采样链在真机逐 token 对照 basalt。做发布验证时应重新做真机冒烟并单独报告结果，不能从 pytest 通过外推。
+- 原生验证分三层：编译绑定并跑 `tests/test_kernel.py` 的 mock 契约；在真实设备上运行可选的流式回归及受控 HTTP/流式样本；对 basalt 采样数值做独立前向/对照。`cmake --build ... --config Release` 只证明可编译；自动化套件默认不加载真实 NPU IR，可选回归也只覆盖提示前缀剥离，没有把当前 C++ 采样链在真机逐 token 对照 basalt。做发布验证时应重新做真机冒烟并单独报告结果，不能从 pytest 通过外推。
 - `native/build/` 与本地验证产物在 `.gitignore` 中；临时脚本/日志不要提交。
 
 ## `doctor` 排障

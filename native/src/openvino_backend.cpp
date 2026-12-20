@@ -468,8 +468,10 @@ class OpenVinoModel : public Model {
 
       // --- fresh InferRequest: owns an independent KV cache state ---
       ov::InferRequest req = compiled_.create_infer_request();
-      std::string emitted;
-      std::string prev_text;
+      // The detokenizer decodes the complete token sequence, including the
+      // prompt. Seed `emitted` with that baseline so the first event carries
+      // only generated text, never the prompt.
+      std::string emitted = detokenize_locked(ids);
       bool first_token = true;
       Clock::time_point after_prefill;
       result.finish_reason = "length";
@@ -537,7 +539,6 @@ class OpenVinoModel : public Model {
         if (stable >= emitted.size() && text.compare(0, emitted.size(), emitted) == 0) {
           event.text = text.substr(emitted.size(), stable - emitted.size());
           emitted.append(event.text);
-          prev_text = text;
         }
         if (first_token) {
           result.ttft_ms = elapsed_ms(started);

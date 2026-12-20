@@ -19,7 +19,7 @@ The package uses a `src/` layout; `[tool.pytest.ini_options]` in `pyproject.toml
 .venv\Scripts\python.exe -m pytest tests/test_basalt_features.py -q
 ```
 
-The suite currently has 25 tests and needs no NPU:
+The suite currently collects 26 tests and needs no NPU by default:
 
 | File | Coverage |
 | --- | --- |
@@ -27,9 +27,18 @@ The suite currently has 25 tests and needs no NPU:
 | `tests/test_engine.py` | Mock generation/streaming, unknown model, duplicate alias, `health()` loads nothing |
 | `tests/test_api.py` | Health/models, non-streaming chat and SSE, 404, authentication |
 | `tests/test_basalt_features.py` | Fragmented stop, thinking split, tool call parsing, custom templates, priority/gate timeout/full/pause/lease, sampling parameters/logprobs/usage/metrics, Anthropic and Completions, pause/wake/sleep/load/unload lifecycle, busy unload refusal |
-| `tests/test_kernel.py` | pybind11 mock backend contract; skipped when the extension is not built |
+| `tests/test_kernel.py` | pybind11 mock backend contract plus an opt-in real-device regression that streaming text never contains the prompt prefix; skipped when the extension is not built or the environment variable is unset |
 
 `fastapi.testclient` emits an upstream `StarletteDeprecationWarning` with newer `httpx`; this is unrelated to project code. Unit tests use `backend: "mock"`: they exercise HTTP, gate, parser, and metrics paths, not real model inference or numerical sampling equivalence.
+
+The real-device regression is skipped by default. With a working OpenVINO IR and NPU, run it explicitly (it compiles the model and generates two greedy tokens, so its runtime depends on the device):
+
+```powershell
+$env:JINGSHE_REAL_NPU_MODEL = "models/Qwen3-1.7B-int8-ov"
+.venv\Scripts\python.exe -m pytest tests/test_kernel.py -q
+```
+
+`JINGSHE_REAL_NPU_DEVICE` overrides the default `NPU`. The case only guards the streaming-prefix regression on a small controlled sample; it is not a numerical sampling-equivalence or performance benchmark.
 
 ## Native kernel
 
@@ -51,7 +60,7 @@ cmake --build native/build --config Release --parallel 8
 - C++20. With `JINGSHE_WITH_PYTHON=ON`, `pybind11_add_module` produces `jingshe_kernel*.pyd` (normally under `native/build/py/Release/`, depending on whether the generator is multi-config); otherwise a static `jingshe_kernel` library is built.
 - If OpenVINO is missing or `JINGSHE_WITH_OPENVINO` is off, only the mock backend builds and CMake prints `OpenVINO kernel: disabled (...)`; this allows an extension build on a development machine with no NPU.
 - `engine/native.py` adds the checkout's `native/build/py/Release` to the import path. Other build directories need `PYTHONPATH` or the `.pyd` on an import path.
-- Native validation has three levels: compile the binding and run the mock contract in `tests/test_kernel.py`; run the `native` backend on real hardware through a manual/controlled script; compare sampling against basalt's independent forward numerics. The latest sampling-chain corrections and `cmake --build ... --config Release` were build-verified, but the automated suite does not load a real NPU IR and the current C++ sampler has not been token-for-token compared with basalt on hardware. A release check should repeat a controlled hardware smoke run and report it separately, never infer it from pytest.
+- Native validation has three levels: compile the binding and run the mock contract in `tests/test_kernel.py`; run the opt-in streaming regression and controlled HTTP/streaming samples on real hardware; compare sampling against basalt's independent forward numerics. `cmake --build ... --config Release` only establishes that the extension compiles. The automated suite does not load a real NPU IR by default, and the opt-in regression only covers prompt-prefix removal; the current C++ sampler has not been token-for-token compared with basalt on hardware. A release check should repeat controlled hardware smoke runs and report them separately, never infer them from pytest.
 - `native/build/` and local verification outputs are gitignored; keep temporary scripts/logs out of commits.
 
 ## `doctor` troubleshooting
