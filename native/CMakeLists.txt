@@ -8,7 +8,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(JINGSHE_WITH_OPENVINO "Build the OpenVINO kernel" OFF)
 find_package(OpenVINO QUIET COMPONENTS Runtime)
 
-set(JINGSHE_KERNEL_SRCS src/mock_backend.cpp)
+set(JINGSHE_KERNEL_SRCS src/mock_backend.cpp src/spec/suffix_drafter.cpp)
 
 if(JINGSHE_WITH_OPENVINO AND OpenVINO_FOUND)
   list(APPEND JINGSHE_KERNEL_SRCS src/openvino_backend.cpp)

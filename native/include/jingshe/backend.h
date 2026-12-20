@@ -33,6 +33,12 @@ struct ModelSpec {
   // persistent compile cache (NPUW_CACHE_DIR). -1 auto (unfold on 3720, keep
   // the driver default elsewhere), 0 unfold, 1 fold.
   int npu_fold{-1};
+  // NPU speculative decoding: verify up to this many candidate tokens per
+  // inference round (NPUW_LLM_MAX_GENERATION_TOKEN_LEN, aligned up to 8 by
+  // NPUW when > 1). Candidates come from an n-gram suffix-lookup drafter and
+  // each row of the multi-token logits is verified greedily, so the setting
+  // only takes effect for greedy generation on NPU. 0 disables it.
+  int npu_spec_tokens{0};
 };
 
 struct GenerationParams {
@@ -96,6 +102,12 @@ struct GenerationProfile {
   double detokenize_ms{0.0};
   double callback_ms{0.0};
   double wall_ms{0.0};
+  // Speculative decoding (NPU greedy only; zero on the classic path):
+  // rounds staged, candidate tokens proposed by the drafter, and tokens the
+  // verifier accepted.
+  int spec_rounds{0};
+  int spec_proposed{0};
+  int spec_accepted{0};
 };
 
 struct GenerationResult {

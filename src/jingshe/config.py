@@ -49,6 +49,21 @@ class ModelConfig(BaseModel):
             "with cache) instead of ~1s/step folded."
         ),
     )
+    speculative: bool | None = Field(
+        default=None,
+        description=(
+            "NPU speculative decoding: n-gram suffix-lookup candidates verified K-at-a-time "
+            "(NPUW_LLM_MAX_GENERATION_TOKEN_LEN). Applies to greedy generation on NPU only; "
+            "sampled requests keep the classic single-token loop. None keeps it off."
+        ),
+    )
+    spec_max_tokens: int | None = Field(
+        default=None,
+        alias="spec-max-tokens",
+        ge=2,
+        le=64,
+        description="Candidates per speculative verify round; NPUW aligns the value up to 8. Default 8.",
+    )
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 

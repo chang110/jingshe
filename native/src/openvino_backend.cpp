@@ -13,6 +13,7 @@
 // Log probabilities
 // are always computed from the raw head logits, before any of those stages.
 #include "jingshe/backend.h"
+#include "jingshe/spec/suffix_drafter.hpp"
 
 #include <openvino/openvino.hpp>
 
@@ -149,6 +150,47 @@ void raw_logprobs(const float* raw, size_t n, int64_t picked, int top_k, float& 
 }
 
 // --- Sampling chain (port of basalt src/kernels/cuda/sampler*.cuh) ---------
+// Greedy pick shared by sample_token and speculative verification: logit_bias
+// plus the explicit penalties over the last penalty_last_n entries of
+// `history`, then the finite maximum (ties take the smaller token id). The
+// speculative verifier calls this per candidate row with a history extended
+// by the already-accepted candidates, which is exactly the distribution the
+// equivalent single-step greedy pick would have seen.
+int64_t greedy_pick(const float* raw, size_t n, const GenerationParams& p, const std::vector<int64_t>& history) {
+  std::vector<float> x(raw, raw + n);
+  for (const auto& [id, bias] : p.logit_bias) {
+    if (id >= 0 && static_cast<size_t>(id) < n) x[id] += bias;
+  }
+  const int h = std::min(p.penalty_last_n, static_cast<int>(history.size()));
+  const bool has_penalty = h > 0 && (p.repetition_penalty != 1.0f || p.presence_penalty != 0.0f ||
+                                     p.frequency_penalty != 0.0f);
+  if (has_penalty) {
+    std::unordered_map<int64_t, int> counts;
+    counts.reserve(static_cast<size_t>(h) * 2 + 1);
+    for (int i = static_cast<int>(history.size()) - h; i < static_cast<int>(history.size()); ++i) {
+      const int64_t id = history[static_cast<size_t>(i)];
+      if (id >= 0 && static_cast<size_t>(id) < n) ++counts[id];
+    }
+    for (const auto& [id, c] : counts) {
+      float& l = x[static_cast<size_t>(id)];
+      if (p.repetition_penalty != 1.0f) l = l <= 0.0f ? l * p.repetition_penalty : l / p.repetition_penalty;
+      l -= static_cast<float>(c) * p.frequency_penalty + p.presence_penalty;
+    }
+  }
+  int64_t best_id = 0;
+  float best = -std::numeric_limits<float>::infinity();
+  bool found = false;
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(x[i])) continue;
+    if (!found || x[i] > best) {
+      found = true;
+      best = x[i];
+      best_id = static_cast<int64_t>(i);
+    }
+  }
+  return best_id;
+}
+
 int sample_token(const float* raw, size_t n, const GenerationParams& p, const std::vector<int64_t>& history,
                  uint64_t counter, uint64_t seed, bool want_logprobs, float& picked_lp,
                  std::vector<std::pair<int64_t, float>>& top) {
@@ -397,9 +439,10 @@ int sample_token(const float* raw, size_t n, const GenerationParams& p, const st
 class OpenVinoModel : public Model {
  public:
   OpenVinoModel(ov::CompiledModel compiled, ov::CompiledModel tokenizer, ov::CompiledModel detokenizer, bool is_npu,
-                int context_length, int max_prompt_length)
+                int context_length, int max_prompt_length, int spec_tokens)
       : compiled_(std::move(compiled)), tokenizer_(std::move(tokenizer)), detokenizer_(std::move(detokenizer)),
-        is_npu_(is_npu), context_length_(context_length), max_prompt_length_(max_prompt_length) {}
+        is_npu_(is_npu), context_length_(context_length), max_prompt_length_(max_prompt_length),
+        spec_tokens_(spec_tokens), debug_spec_(std::getenv("JINGSHE_SPEC_DEBUG") != nullptr) {}
 
   int context_length() const override { return context_length_; }
   int max_prompt_length() const override { return max_prompt_length_; }
@@ -500,6 +543,266 @@ class OpenVinoModel : public Model {
       bool first_token = true;
       Clock::time_point after_prefill;
       result.finish_reason = "length";
+
+      // ---- Speculative decoding (NPU, greedy, NPUW_LLM_MAX_GENERATION_TOKEN_LEN > 1) ----
+      // Candidates come from an n-gram suffix-lookup drafter over prompt + accepted
+      // output. Every round stages K tokens; the NPU verifies all of them in one
+      // generate call and rolls the KV cache back to position_ids[0] at the next
+      // call, so rejected tails cost nothing extra. Each row is verified with the
+      // greedy distribution of the equivalent single step (bias + penalties over
+      // the history extended by the accepted candidates), which makes this path
+      // bit-exact with the classic greedy loop. Sampled generations (temperature
+      // > 0) keep the classic path: verifying stochastic proposals needs the
+      // per-candidate probabilities and a rejection scheme that is not wired yet.
+      if (spec_tokens_ > 0 && is_npu_ && params.temperature <= 0.0f) {
+        const int K = spec_tokens_;
+        jingshe::spec::SuffixDrafter drafter(3, 32, 1u << 19);
+        // Token ids for this vocab fit in int32 (max 151936); the drafter's
+        // int32 history is therefore lossless.
+        drafter.sync(reinterpret_cast<const int32_t*>(ids.data()), ids.size());
+        const auto vocab_of = [&](const ov::Tensor& t) {
+          const size_t total = t.get_size();
+          const size_t rows = t.get_shape().size() > 1 ? t.get_shape()[1] : 1;
+          return total / rows;
+        };
+        const auto emit_token = [&](const int64_t next, float picked_lp,
+                                    std::vector<std::pair<int64_t, float>>&& top) -> bool {
+          phase = Clock::now();
+          const std::string text = detokenize_locked(ids);
+          lap(profile.detokenize_ms, phase);
+          size_t stable = text.size();
+          while (stable >= 3 && static_cast<unsigned char>(text[stable - 3]) == 0xEF &&
+                 static_cast<unsigned char>(text[stable - 2]) == 0xBF &&
+                 static_cast<unsigned char>(text[stable - 1]) == 0xBD) {
+            stable -= 3;
+          }
+          TokenEvent event;
+          event.id = next;
+          event.logprob = picked_lp;
+          event.top_logprobs = std::move(top);
+          if (stable >= emitted.size() && text.compare(0, emitted.size(), emitted) == 0) {
+            event.text = text.substr(emitted.size(), stable - emitted.size());
+            emitted.append(event.text);
+          }
+          if (first_token) {
+            result.ttft_ms = elapsed_ms(started);
+            first_token = false;
+          }
+          phase = Clock::now();
+          const bool keep_going = on_token(event);
+          lap(profile.callback_ms, phase);
+          if (!keep_going) {
+            result.cancelled = true;
+            result.finish_reason = "cancelled";
+          }
+          return keep_going;
+        };
+
+        // --- prefill: same staging as the classic loop; the next-token
+        // prediction is the LAST logits row of the prefill output. ---
+        {
+          const size_t seq_len = ids.size();
+          const size_t position = ids.size() - 1;
+          const size_t mask_len = position + 1;
+          phase = Clock::now();
+          ov::Tensor in_ids(ov::element::i64, {1, seq_len});
+          ov::Tensor in_mask(ov::element::i64, {1, mask_len});
+          ov::Tensor in_pos(ov::element::i64, {1, seq_len});
+          ov::Tensor beam(ov::element::i32, {1});
+          int64_t* idp = in_ids.data<int64_t>();
+          int64_t* maskp = in_mask.data<int64_t>();
+          int64_t* posp = in_pos.data<int64_t>();
+          for (size_t i = 0; i < mask_len; ++i) maskp[i] = 1;
+          for (size_t i = 0; i < seq_len; ++i) {
+            posp[i] = static_cast<int64_t>(position - static_cast<long>(seq_len) + 1 + static_cast<long>(i));
+            idp[i] = ids[ids.size() - seq_len + i];
+          }
+          beam.data<int32_t>()[0] = 0;
+          lap(profile.input_prepare_ms, phase);
+          phase = Clock::now();
+          req.set_tensor(compiled_.inputs()[0], in_ids);
+          req.set_tensor(compiled_.inputs()[1], in_mask);
+          req.set_tensor(compiled_.inputs()[2], in_pos);
+          if (compiled_.inputs().size() > 3) req.set_tensor(compiled_.inputs()[3], beam);
+          lap(profile.input_set_ms, phase);
+          phase = Clock::now();
+          req.infer();
+          const double infer_ms = elapsed_ms(phase);
+          result.prefill_ms = infer_ms;
+          profile.prefill_infer_ms += infer_ms;
+          after_prefill = Clock::now();
+          phase = Clock::now();
+          ov::Tensor logits_out = req.get_tensor(compiled_.outputs()[0]);
+          const float* logits = logits_out.data<float>();
+          const size_t vocab = vocab_of(logits_out);
+          const size_t rows = logits_out.get_shape().size() > 1 ? logits_out.get_shape()[1] : 1;
+          const float* last = logits + (rows - 1) * vocab;
+          lap(profile.output_ms, phase);
+          float picked_lp = 0.0f;
+          std::vector<std::pair<int64_t, float>> top;
+          const int64_t next = sample_token(last, vocab, params, ids, 0, seed, params.logprobs, picked_lp, top);
+          ids.push_back(next);
+          ++result.completion_tokens;
+          drafter.append(static_cast<int32_t>(next));
+          if (std::find(eos.begin(), eos.end(), next) != eos.end()) {
+            result.finish_reason = "stop";
+          } else {
+            if (!emit_token(next, picked_lp, std::move(top))) {
+              result.decode_ms = result.prefill_ms > 0.0 ? elapsed_ms(after_prefill) : 0.0;
+              profile.wall_ms = elapsed_ms(started);
+              return result;
+            }
+          }
+        }
+        if (result.finish_reason != "length") {
+          result.decode_ms = result.prefill_ms > 0.0 ? elapsed_ms(after_prefill) : 0.0;
+          profile.wall_ms = elapsed_ms(started);
+          return result;
+        }
+
+        // --- decode rounds: propose drafts, verify all rows in one shot ---
+        // Row semantics: the input chain d[0..K-1] occupies positions p..p+K-1;
+        // logits row i is the distribution AFTER d[i], i.e. the prediction for
+        // position p+i+1. d[0] = ids.back() was already produced greedily by the
+        // previous round (or the prefill), so it needs no verification; row i
+        // therefore verifies cand[i] for i in 0..K-2, and row K-1 predicts one
+        // token past the chain — its pick is a valid greedy output whenever the
+        // full chain accepts.
+        // NOTE: propose() emits the matched continuation through the CURRENT
+        // history token (hist_[best_end+1 .. cur], cur included), so its output
+        // is [draft_1 .. draft_m, last]; the trailing `last` is the chain anchor
+        // already in ids, not a draft, and is stripped here.
+        std::vector<int32_t> cand(static_cast<size_t>(K));
+        const bool no_propose = std::getenv("JINGSHE_SPEC_NO_PROPOSE") != nullptr;
+        while (result.completion_tokens < allowed) {
+          const int proposed_raw = no_propose ? 0 : drafter.propose(K, cand.data());
+          const int proposed = proposed_raw > 0 ? proposed_raw - 1 : 0;  // strip trailing last
+          const int verify = std::min(proposed, K - 1);  // rows 0..verify-1 check cand
+          ++profile.spec_rounds;
+          profile.spec_proposed += proposed;
+          if (proposed == 0) {
+            // No match: fill the chain with the current token and verify
+            // nothing; the round simply emits row 0's pick (one token), which
+            // is exactly the K=1 greedy distribution. Fixed-width staging keeps
+            // the fast path, unlike a 1-token round which repacks to the K-token
+            // shape at ~3x the cost.
+            std::fill(cand.begin(), cand.end(), static_cast<int32_t>(ids.back()));
+          } else if (proposed < K - 1) {
+            // Pad to the static width; rows proposed..K-2 are never verified,
+            // and row K-1's pick is NOT emitted here (its distribution is
+            // polluted by the pad token), so the round yields only the
+            // proposed chain when everything accepts.
+            std::fill(cand.begin() + proposed, cand.end(), cand[static_cast<size_t>(proposed) - 1]);
+          }
+          // First free KV position: the prompt occupies 0..ids.size()-2 and the
+          // prefill already produced the token at ids.size()-1, whose KV entry is
+          // written by this very round. past_len (the static-mask prefix that
+          // NPUW copies into the KV mask) is therefore ids.size()-1.
+          const size_t position = ids.size() - 1;  // next free position index
+          const size_t mask_len = position + static_cast<size_t>(K);
+          phase = Clock::now();
+          ov::Tensor in_ids(ov::element::i64, {1, static_cast<size_t>(K)});
+          ov::Tensor in_mask(ov::element::i64, {1, mask_len});
+          ov::Tensor in_pos(ov::element::i64, {1, static_cast<size_t>(K)});
+          ov::Tensor beam(ov::element::i32, {1});
+          int64_t* idp = in_ids.data<int64_t>();
+          int64_t* maskp = in_mask.data<int64_t>();
+          int64_t* posp = in_pos.data<int64_t>();
+          for (size_t i = 0; i < mask_len; ++i) maskp[i] = 1;
+          idp[0] = static_cast<int64_t>(ids.back());
+          posp[0] = static_cast<int64_t>(position);
+          for (int i = 1; i < K; ++i) {
+            idp[i] = cand[static_cast<size_t>(i) - 1];
+            posp[i] = static_cast<int64_t>(position + static_cast<size_t>(i));
+          }
+          beam.data<int32_t>()[0] = 0;
+          lap(profile.input_prepare_ms, phase);
+          phase = Clock::now();
+          req.set_tensor(compiled_.inputs()[0], in_ids);
+          req.set_tensor(compiled_.inputs()[1], in_mask);
+          req.set_tensor(compiled_.inputs()[2], in_pos);
+          if (compiled_.inputs().size() > 3) req.set_tensor(compiled_.inputs()[3], beam);
+          lap(profile.input_set_ms, phase);
+          phase = Clock::now();
+          req.infer();
+          profile.decode_infer_ms += elapsed_ms(phase);
+          phase = Clock::now();
+          ov::Tensor logits_out = req.get_tensor(compiled_.outputs()[0]);
+          const float* logits = logits_out.data<float>();
+          const size_t vocab = vocab_of(logits_out);
+          lap(profile.output_ms, phase);
+
+          // Verify rows 0..verify-1 greedily against the history extended by
+          // the accepted candidates. (token, logits row) pairs carry both the
+          // accepted proposals and the correction row for emission below.
+          phase = Clock::now();
+          std::vector<int64_t> ext = ids;
+          std::vector<std::pair<int64_t, size_t>> produced;
+          produced.reserve(static_cast<size_t>(K) + 1);
+          int accepted = 0;
+          while (accepted < verify) {
+            const float* row = logits + static_cast<size_t>(accepted) * vocab;
+            const int64_t pick = greedy_pick(row, vocab, params, ext);
+            if (pick != cand[static_cast<size_t>(accepted)]) break;
+            ext.push_back(pick);
+            produced.emplace_back(pick, static_cast<size_t>(accepted));
+            ++accepted;
+          }
+          profile.spec_accepted += accepted;
+          if (accepted < verify || verify == 0) {
+            // Rejected at row `accepted` (or nothing to verify): that row's
+            // greedy pick is the correction token that finishes the round.
+            const float* row = logits + static_cast<size_t>(accepted) * vocab;
+            const int64_t fix = greedy_pick(row, vocab, params, ext);
+            produced.emplace_back(fix, static_cast<size_t>(accepted));
+          } else if (verify == K - 1) {
+            // Full chain accepted: row K-1 predicts position p+K from the
+            // exact greedy history (KV + d[0..K-1]), so its pick extends the
+            // round to K tokens.
+            const float* row = logits + static_cast<size_t>(K - 1) * vocab;
+            const int64_t extra = greedy_pick(row, vocab, params, ext);
+            produced.emplace_back(extra, static_cast<size_t>(K - 1));
+          }
+          lap(profile.sample_ms, phase);
+
+          if (debug_spec_) {
+            std::fprintf(stderr, "[spec] pos=%zu proposed=%d verify=%d accepted=%d produced=%zu",
+                         position, proposed, verify, accepted, produced.size());
+            for (const auto& [tok, row] : produced) std::fprintf(stderr, " t%d@r%zu", static_cast<int>(tok), row);
+            std::fprintf(stderr, "\n");
+          }
+
+          bool stop_round = false;
+          for (const auto& [next, row] : produced) {
+            if (result.completion_tokens >= allowed) {
+              result.finish_reason = "length";
+              stop_round = true;
+              break;
+            }
+            ids.push_back(next);
+            ++result.completion_tokens;
+            drafter.append(static_cast<int32_t>(next));
+            float picked_lp = 0.0f;
+            std::vector<std::pair<int64_t, float>> top;
+            if (params.logprobs) {
+              raw_logprobs(logits + row * vocab, vocab, next, params.top_logprobs, picked_lp, top);
+            }
+            if (std::find(eos.begin(), eos.end(), next) != eos.end()) {
+              result.finish_reason = "stop";
+              stop_round = true;
+              break;
+            }
+            if (!emit_token(next, picked_lp, std::move(top))) {
+              stop_round = true;
+              break;
+            }
+          }
+          if (stop_round) break;
+        }
+        result.decode_ms = result.prefill_ms > 0.0 ? elapsed_ms(after_prefill) : 0.0;
+        profile.wall_ms = elapsed_ms(started);
+        return result;
+      }
 
       for (int step = 0; step < allowed; ++step) {
         const size_t seq_len = step == 0 ? ids.size() : 1;
@@ -628,6 +931,8 @@ class OpenVinoModel : public Model {
   bool is_npu_ = false;
   int context_length_ = 4096;
   int max_prompt_length_ = 0;
+  int spec_tokens_ = 0;
+  bool debug_spec_ = false;
   bool closed_ = false;
   std::mutex infer_mutex_;
   std::mutex tok_mutex_;
@@ -664,6 +969,7 @@ class OpenVinoBackend : public Backend {
       ov::AnyMap compile_props;
       int effective_context = spec.max_context > 0 ? spec.max_context : 4096;
       int compiled_prompt_limit = 0;
+      int spec_tokens = 0;
       if (spec.device.find("NPU") != std::string::npos) {
         // NPU cannot compile the dynamic (?,?) IR directly ("Upper bounds are
         // not specified"); the official genai path compiles it as an NPUW LLM
@@ -728,9 +1034,16 @@ class OpenVinoBackend : public Backend {
         }
         // Persist NPUW compiler outputs next to the model. Without this the
         // unfolded graph would recompile on every process start. A read-only
-        // model directory only costs the cache (loading still works).
+        // model directory only costs the cache (loading still works). The
+        // speculative K changes the static generate reshape, so it gets its
+        // own cache directory: a K=1 and a K=8 graph must never share one.
         std::error_code cache_ec;
-        const std::filesystem::path cache_dir = std::filesystem::path(dir) / "npu_cache";
+        std::filesystem::path cache_dir = std::filesystem::path(dir) / "npu_cache";
+        if (spec.npu_spec_tokens > 1) {
+          spec_tokens = spec.npu_spec_tokens;
+          compile_props["NPUW_LLM_MAX_GENERATION_TOKEN_LEN"] = static_cast<uint32_t>(spec_tokens);
+          cache_dir = std::filesystem::path(dir) / ("npu_cache_spec" + std::to_string(spec_tokens));
+        }
         if (std::filesystem::create_directories(cache_dir, cache_ec) || !cache_ec) {
           compile_props["NPUW_CACHE_DIR"] = cache_dir.string();
         }
@@ -765,7 +1078,7 @@ class OpenVinoBackend : public Backend {
       error.clear();
       const bool is_npu = spec.device.find("NPU") != std::string::npos;
       return std::make_unique<OpenVinoModel>(std::move(compiled), std::move(tokenizer), std::move(detokenizer), is_npu,
-                                            effective_context, compiled_prompt_limit);
+                                            effective_context, compiled_prompt_limit, spec_tokens);
     } catch (const std::exception& e) {
       error = std::string("load failed on ") + spec.device + ": " + e.what();
       return nullptr;
