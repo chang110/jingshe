@@ -3,102 +3,92 @@
 ## 分层
 
 ```
-HTTP 客户端（OpenAI SDK / curl）
+HTTP 客户端（OpenAI SDK / Anthropic SDK / curl）
         │
         ▼
-server/app.py ── FastAPI 路由、OpenAI 报文编解码、SSE、鉴权
-        │  只依赖 engine 的契约类型
+server/app.py ── 路由、SSE、控制接口、错误响应、鉴权
+        │  server/schemas.py ── pydantic 请求模型
+        │  server/generation.py ── 校验、模板渲染、输出解析、取消、指标观察
         ▼
-engine/registry.py ── Engine：别名 → 模型，懒加载 + 线程安全 + 错误缓存 + 健康状态
-        │
+engine/registry.py ── Engine：别名 → 模型、懒加载、休眠/暂停/卸载、健康状态、Prometheus 文本
+        │  engine/runtime.py ── ModelGate 准入队列、租约、Metrics
+        │  engine/template.py ── 模型 chat_template 渲染
+        │  engine/parsers.py ── stop 序列、推理区段、工具调用解析
         ▼
-engine/base.py ── Backend / LoadedModel 抽象契约、GenerationParams、异常体系
+engine/base.py ── Backend / LoadedModel / GenerationStream 契约、GenerationParams、异常
         │
-   ┌────┴─────┐
-   ▼          ▼
-openvino.py  mock.py ── 各自把契约落到具体运行时
-   │
-   ▼（规划中）
-native/ ── C++ 内核：设备内存、KV cache、采样器
+   ┌────┼──────────┐
+   ▼    ▼          ▼
+ mock.py openvino.py native.py ── 将契约落到具体运行时
+                         │
+                         ▼
+ native/ ── C++ 内核：OpenVINO 自回归循环、KV cache、C++ 采样链、tokenizer、logprobs
 ```
 
-原则：**上层只认契约，不认运行时**。`server` 层不知道 OpenVINO 存在，`engine` 层不知道 HTTP 存在。加一个 NPU 厂商只新增一个 `Backend` 实现，不动路由和配置结构。
-
-C++ 侧 [backend.h](../../native/include/jingshe/backend.h) 是同一份契约的镜像（`ModelSpec` / `GenerationParams` / `Model::generate` / `Backend::load`），两边字段名一一对应。改任意一侧时要同步另一侧，否则未来绑定原生内核时会对不上。
+规则是**上层只认契约，不认运行时**：路由不直接判断模型是不是 OpenVINO，后端也不处理 HTTP。新增 NPU 后端只增加一个 `Backend` 实现和注册项，不改变 API 报文。C++ 头文件 [backend.h](../../native/include/jingshe/backend.h) 镜像 Python 契约，见 [backends.md](backends.md)。
 
 ## 模块职责
 
-### config.py
+### `config.py`
 
-`load_config(path)` 读 JSON，用 pydantic 校验成 `ServiceConfig`。三类模型：`ServiceConfig`（version / models / server / log-level）、`ServerConfig`（host / port / api-keys）、`ModelConfig`（单个模型的路径、别名、后端、设备、精度、上下文长度）。
+`load_config(path)` 读取 JSON，用 pydantic 校验为 `ServiceConfig`：`version`、`models`、`server`、`log-level`、`default-priority`。`ModelConfig` 包括模型路径、别名、后端、设备、精度、上下文上限、`device-id`、并发与排队设置。字段集封闭（`extra="forbid"`），同时接受 snake_case 与 kebab-case 别名。完整字段见 [configuration.md](configuration.md)。
 
-`ModelConfig.name` 是对外别名：显式 `alias` 优先，否则取 `Path(model).stem`。字段同时支持 snake_case 和配置里的 kebab-case（`max-context` / `device-id` / `api-keys` / `log-level`），靠 `populate_by_name`。
+`ModelConfig.name` 是接口看到的别名：显式 `alias` 优先，否则为模型路径最后一段的文件名（目录也取名称，不附加扩展名）。
 
-字段集是封闭的（`extra="forbid"`），拼错的键直接报错而不是被忽略——配置错误应当在启动时暴露，不要等到请求时。
+### `engine/base.py`
 
-### engine/base.py
+- `Backend.available() -> (bool, str)` 不加载权重；`Backend.load(config) -> LoadedModel` 编译模型。
+- `LoadedModel` 提供文本级 `generate` / `stream`、token 级 `stream_detailed() -> GenerationStream`、`chat()` 默认实现、`tokenize()` / `detokenize()`、`close()`。`stream_detailed()` 的默认适配器把文本片段包装为 `TokenEvent`，原生与 mock 后端覆写它以报告真实 token 数、耗时与 logprobs。
+- `GenerationStream` 是 token 事件迭代器，迭代结束后 `stream.result` 给出 `GenerationResult`：`ok/cancelled/finish_reason/error`、prompt/completion token 数、prefill/decode/TTFT 毫秒和缓存 token。
+- `GenerationParams` 统一携带采样参数、bias/stop 等；`TokenEvent` 可带 token id、选定 token 的 logprob 和 top 候选。C++ `GenerationParams` / `TokenEvent` / `GenerationResult` 是同一契约的原生版本。
+- 异常是可映射的错误：`ModelNotFoundError`(404)、`ContextLengthError`(400)、`ModelBusyError`(409)、`QueueFullError`(429)、`ModelPausedError`/`QueueTimeoutError`/`ModelLoadError`(503)、`ModelInferenceError`(500)。请求错误在服务层另以 `RequestError` 表示。
 
-契约本身：
+### `engine/registry.py` 与 `engine/runtime.py`
 
-- `Backend.available() -> (bool, str)`：运行时是否可用，不可用时给出原因（缺库、缺驱动、无设备）。供 `doctor` 和 `/health` 使用，**不加载权重**。
-- `Backend.load(config) -> LoadedModel`：把模型编译/装载到指定设备。
-- `LoadedModel.generate(prompt, params) -> str`、`LoadedModel.stream(prompt, params) -> Iterator[str]`、`LoadedModel.chat(messages, params) -> str`、`LoadedModel.close()`。
-- `chat()` 有默认实现：把消息按 `role: content` 逐行拼成 prompt。有 chat template 的后端应覆写它。
-- 异常：`JingsheError`（基类）、`ModelNotFoundError`（别名不存在）、`ModelLoadError`（权重或运行时不可用）。HTTP 层按类型映射状态码，因此新增异常类型时要同时决定状态码。
+`Engine` 是唯一管理 `LoadedModel` 生命周期的地方。它持有每个别名的 `ModelGate`、懒加载模型、加载错误、休眠集合和进程级 `Metrics`。
 
-`GenerationParams` 是后端无关的采样参数（`max_tokens` / `temperature` / `top_p` / `stop` / `extra`）。运行时专有的参数走 `extra`，不要污染公共字段。
+- `get(alias)` 命中模型直接返回；命中错误缓存继续抛 `ModelLoadError`。首次加载在锁内进行，避免并发编译同一模型。失败的 `ModelLoadError` 被记住，直到显式 `unload` 清除。加载不自动恢复休眠模型，也不触发暂停检查；准入在 `ModelGate`。
+- `pause` 对门控置暂停并唤醒等待者，让新请求立即得到 `ModelPausedError`；已在运行的请求不被中断。`resume`（HTTP `/wake` 调用）解除暂停。`sleep` 关闭空闲已加载模型并标记休眠；`wake` 清除休眠/暂停标记但不立即编译。`load` 拒绝休眠模型；`unload` 清除模型和错误缓存。`unload`、`sleep` 遇到运行中或排队中的请求抛 `ModelBusyError`。
+- `health()` 绝不加载权重：已加载为 `loaded`，休眠为 `asleep`，错误为 `error: …`，否则调用后端 `available()` 得 `ready` 或 `unavailable: …`。顶层 `loaded` 反映是否有任一就绪模型。
+- `ModelGate.acquire(ticket)` 保证每模型同时运行数不超过 `max-num-seqs`；等待队列按优先级（数字越大越先）排序，同优先级 FIFO。`max-queue` 统计等待者而非运行者，`0` 表示无队列长度上限；`queue-timeout-ms` 只约束等待时间，`0` 表示无限等待。`Lease` 由上下文管理器释放槽位，取消可作用于排队者或在生成回调时协作停止。
+- `Metrics` 保存在内存中，按标签累计请求/错误/吞吐计数器、延迟/速率直方图，并提供 JSON 快照和 Prometheus 文本格式渲染。
 
-### engine/registry.py
+### `engine/template.py`
 
-`Engine` 持有配置、后端实例、已加载模型和加载错误，是唯一允许触碰 `LoadedModel` 生命周期的地方。
+读取模型包 `tokenizer_config.json` 中的 `chat_template`，用 `ImmutableSandboxedEnvironment` 编译渲染；模板异常、没有 `enable_thinking` 的模型启用 thinking、非法消息或只含图片等非文本内容都成为可映射到 400 的 `TemplateError`。无模板的后端走内置 ChatML 回退。`normalize_messages` 归一 `developer → system`、文本 content parts、assistant `reasoning_content`/`tool_calls` 和 tool 关联字段。`render_and_count` 在模型具备 tokenizer 时立即编码渲染后的提示，返回文本与真实 token id；tokenizer 不可用或失败属于请求预处理错误。
 
-- `get(alias)`：命中缓存直接返回；命中错误缓存直接抛 `ModelLoadError`；否则加锁加载，成功后缓存。**加载失败会被记住**，同一进程内不会重试——避免每个请求都去重试一个必然失败的编译。要重试就重启进程。
-- `health()`：返回每个模型的状态字符串，**不触发加载**，所以 `/health` 可以频繁调用。
-- 构造时校验别名唯一，重复直接 `ValueError`。
+### `engine/parsers.py`
 
-### engine/native.py
+`StopMatcher` 跨片段匹配客户端 stop 并保留可能是部分匹配的尾部；`ReasoningSplitter` 处理 ` thinking`/`</think>` 并把推理和正文分流；`ToolCallParser` 识别 `<tool_call>…</tool_call>` 中的 `name` 与 `arguments`，可以跨 token，非法 JSON 不当成已确认工具调用。服务层把它们组合进 `OutputAssembler`，为 OpenAI 和 Anthropic 生成不同增量。
 
-`NativeBackend` 包装 pybind11 模块 `jingshe_kernel`（见 [backends.md](backends.md) 的原生内核现状）：`available()` / `load()` 直接转发给 C++ 的 `Backend`；`NativeModel.stream()` 起一个线程跑 C++ `generate()`，token 回调写入 `queue.Queue`，Python 生成器从队列取出并逐段 yield。C++ 侧异常在线程里捕获后经队列重抛为 `ModelLoadError`。模块未构建时 `available()` 返回 `(False, "jingshe_kernel module not built ...")`，`load()` 抛 `ModelLoadError`。
+### 后端
 
-### engine/openvino.py
-
-`available()` 导入 `openvino`、建 `ov.Core()`、列出可用设备；`load()` 检查路径存在，再按 `precision` 映射成 OpenVINO 的 `PRECISION` 属性去 `compile_model`。任何底层异常都包装成 `ModelLoadError`，并把设备名带进消息里。
-
-`generate()` 目前抛 `ModelLoadError` 并提示改用 mock 或 native：自回归生成只在原生内核里（见 [backends.md](backends.md)）。
-
-### engine/mock.py
-
-确定性输出，用于无 NPU 环境下跑通服务、写测试、验证配置。`chat()` 取最后一条用户消息，输出 `[mock:<别名>] echo: <内容>`；`stream()` 按 8 字符切片，用来验证 SSE 分片。
-
-### server/app.py
-
-`create_app(config, engine=None)` 建应用，engine 挂在 `app.state` 上，测试可以注入。路由：`/health`（无鉴权）、`/v1/models`、`/v1/chat/completions`（后两者受鉴权依赖保护）。
-
-`authorize` 依赖只在 `server.api-keys` 非空时生效，空列表等于不鉴权（本地开发默认）。
-
-流式响应由 `_stream()` 生成器驱动：每个后端产出的片段包成一个 `chat.completion.chunk`，末尾补一个 `finish_reason: "stop"` 的空 delta，最后 `data: [DONE]`。后端在流中途抛 `JingsheError` 时，发一个 error chunk 再收尾——此时 HTTP 状态码已经是 200，错误只能体现在流内。
+- `engine/native.py`：加载 pybind11 扩展 `jingshe_kernel`，转发模型加载/关闭与 tokenizer；`_NativeStream` 在后台线程调用 C++ `generate_detailed`，经线程安全队列向生成器交付 `TokenEvent`，结束后用返回值填充 `GenerationResult`。取消标志由回调轮询，遇到原生上下文超限转成 `ContextLengthError`，其它原生错误转成 `ModelInferenceError`。读取模型元数据（模板、EOS、上下文上限），但显式 `max-context` 优先。
+- `engine/openvino.py`：Python OpenVINO 设备探测与 `compile_model` 封装；当前 `generate()` 明确报不支持，真实生成走 `native`。
+- `engine/mock.py`：确定性后端，不需设备；支持字符级 tokenizer、详细流式 mock logprobs、分片与取消，用于配置、HTTP、队列和指标测试。
 
 ## 请求链路
 
-以一次非流式 `POST /v1/chat/completions` 为例：
+以 `POST /v1/chat/completions` 为例：
 
-1. pydantic 解析请求体，多余字段忽略（兼容客户端多带的参数）。
-2. `engine.get(model)` 解析别名；未配置 → `ModelNotFoundError` → HTTP 404；加载失败 → `ModelLoadError` → HTTP 503。
-3. 请求体转成 `ChatMessage` 列表 + `GenerationParams`（`max_tokens` 缺省 256）。
-4. `model.chat(messages, params)` 拿到文本。
-5. 组装 OpenAI 报文返回，`usage` 目前是占位值。
-
-流式走同一条路径，只是第 4 步换成 `model.stream()` 并逐片段编码。
+1. pydantic 校验基本字段；格式/校验错误经处理器变成符合对应协议的 400。控制面与 `/tokenize` 等也使用相同 OpenAI 形状的错误映射。
+2. `generation.prepare_chat` 解析模型别名（不存在 → 404），检查模型加载状态，校验采样参数、stop、工具选择与 thinking 条件；按模型 tokenizer 渲染消息和工具模板，得到提示文本、token id、启用 thinking 的标记和采样参数。
+3. 请求在对应 `ModelGate` 排队取得租约；暂停、队列满、超时分别成为 503/429/503。等待时间计入指标。
+4. 原生后端调用 C++ `generate_detailed`；prefill 建立该请求自己的 KV，随后自回归解码与采样；每个 token 只交付新增的稳定 UTF-8 文本及可选 raw logprobs/top 候选。
+5. `OutputAssembler` 处理 stop、推理和工具内容，生成 OpenAI chat/completion 或 Anthropic 内容块。非流式一次收集；SSE 在生成过程中发送增量，并在客户端断开时 cancel 租约中的流、排空后台线程和记录取消。
+6. 正文结束原因取 `stop` / `length` / `tool_calls`，映射到 Anthropic 的 `end_turn` / `max_tokens` / `stop_sequence` / `tool_use`；usage、timings 来自内核计数和墙钟/阶段计时。最终 `RequestObserver` 记录延迟、token、完成原因或错误。
 
 ## 并发与错误模型
 
-- **加载串行、推理并发**：加载在 `Engine` 的锁内，避免两个请求同时编译同一模型；已加载模型的调用不加锁，由后端自身负责线程安全（OpenVINO 的 `CompiledModel` 可并发 infer，若后端持有可变状态需自行加锁）。
-- **错误分两类**：`ModelNotFoundError` / `ModelLoadError` 由路由捕获并映射成 404 / 503（带 `detail`）；其余 `JingsheError` 走全局 exception handler，返回 500 与 `{"error": {...}}` 结构。FastAPI 的 `HTTPException` 保持框架默认的 `{"detail": ...}`。
-- **进程级**：`Engine.close()` 释放所有已加载模型；uvicorn 关闭时目前没有挂钩，长驻服务需要注意显式清理。
+- **加载串行，推理有界并发**：`Engine` 的锁保护模型加载、卸载与元数据表；每个模型的门控把实际推理限制在 `max-num-seqs`，允许不同模型同时运行。原生后端内部对共享设备/模型状态的访问自行串行化；KV 属于每个请求。
+- **两个协议两套外壳**：OpenAI 路径错误为 `{"error":{message,type,param,code}}`，Anthropic 路径为 `{"type":"error","error":{type,message}}`。流开始前由异常处理器选择 HTTP 状态；流开始后的错误进入 SSE 流。`/metrics` 的取消计数属于内部结果，不要求真的返回一个 499 HTTP 响应。
+- **进程级**：`Engine.close()` 释放加载模型；测试或嵌入方可显式调用。重启清空指标、错误缓存和模型。
+- 吞吐/延迟计数按服务端观察区间计量；真实硬件的同步推理等待包含在 decode 或 TTFT 中，不能把异步调度时间误当设备计算时间。
 
 ## 已知限制
 
-- `usage.prompt_tokens` 恒为 0，`completion_tokens` 用空白分词近似——没有 tokenizer。
-- `finish_reason` 恒为 `stop`，mock 的 `max_tokens` 截断不会报 `length`。
-- 没有请求排队、批处理和指标采集；一个慢请求会独占一个 uvicorn worker 线程。
-- 只支持 `/v1/chat/completions`，没有 embeddings、补全接口和 Anthropic 兼容层。
+- Python `openvino` 后端仍只做设备探测与编译，不产出 token；NPU/CPU 生成需 `native` 构建与模型包。
+- OpenAI `n` 仅支持 1；工具选择只支持自动或关闭；Anthropic `budget_tokens` 不映射为独立长度限制。
+- 每模型队列是单进程内线程门控，不是跨进程分布式调度器；`/metrics` 不持久化。
+- 当前流式 logprobs 以服务层产出文本片段为单位，不是每个 BPE token 一个 OpenAI chunk 的保证；多采样数值尚未在真实 NPU 与 basalt 对照。
+- 没有 embeddings、批量推理、模型热加载自动重试或跨进程指标聚合。

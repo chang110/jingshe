@@ -1,117 +1,104 @@
-# API
+# HTTP API
 
-Implemented in [server/app.py](../../src/jingshe/server/app.py), request bodies in [server/schemas.py](../../src/jingshe/server/schemas.py). The goal is to match OpenAI Chat Completions payloads so existing clients connect unchanged.
+All endpoints live in one process. When `api-keys` is configured, every route except `GET /health` requires `Authorization: Bearer <key>` or `x-api-key: <key>`. Invalid bodies return 400 (not 422).
 
-OpenAPI JSON at `/openapi.json`, Swagger UI at `/docs`.
+## Routes
 
-## Authentication
-
-With `server.api-keys` empty there is no auth (the local-development default). When non-empty, `/v1/*` requires `Authorization: Bearer <key>` and the token must match one entry exactly, otherwise 401. `/health` never requires auth, so probes work out of the box.
-
-## GET /health
-
-Loads no weights; safe to poll.
-
-```json
-{ "loaded": false, "models": { "qwen3": "ready" } }
-```
-
-- `loaded` is `true` as soon as any model is loaded, and also `true` when no models are configured (there is nothing to load). It does **not** mean "every model is ready".
-- `models.<alias>` values:
-
-| Value | Meaning |
+| Method and path | Purpose |
 | --- | --- |
-| `loaded` | Weights are on the device |
-| `ready` | Not loaded, but the backend reports the device usable |
-| `error: <reason>` | A previous load failed; the error is cached and not retried in this process |
-| `unavailable: <reason>` | The backend reports it unusable (missing library, no device, …) |
+| `GET /health` | Per-model loaded/asleep/failed health without loading weights (no auth) |
+| `GET /v1/models` | `{object:"list", data:[{id, object:"model", created, owned_by:"jingshe"}]}` |
+| `POST /v1/chat/completions` | OpenAI Chat Completions, including SSE |
+| `POST /v1/completions` | OpenAI text completion, SSE, `echo`, `logprobs` |
+| `POST /v1/messages`, `/messages` | Anthropic Messages, including SSE |
+| `POST /v1/messages/count_tokens`, `/messages/count_tokens` | Tokenize the rendered system/messages/tools/thinking prompt → `{input_tokens}` |
+| `POST /tokenize`, `/v1/tokenize` | `{model,text}` → `{tokens:[int]}` |
+| `POST /detokenize`, `/v1/detokenize` | `{model,tokens:[int]}` → `{content}`; 400 without a tokenizer |
+| `GET /slots` | Per-model slots, waiting queue and admission/timeout/rejection counters |
+| `GET /status`, `/v1/status` | `{object:"status", health, slots}` |
+| `GET /metrics` | JSON by default; `?format=prometheus` or `Accept: text/plain` selects Prometheus text |
 
-## GET /v1/models
+## Messages and templates
 
-```json
-{
-  "object": "list",
-  "data": [ { "id": "qwen3", "object": "model", "created": 1797691410, "owned_by": "jingshe" } ]
-}
-```
+Chat messages accept `system`, `developer` (normalized to `system`), `user`, `assistant`, and `tool`. `content` may be a string or `[{"type":"text","text":"..."}]`; images and other parts return 400. Assistant messages may carry `reasoning_content` and `tool_calls`; tool messages may carry `tool_call_id` and `name`. An empty list or unknown role is a request error.
 
-`id` is the configured alias, i.e. the value to send as `model` in chat requests.
+- When the model supplies a `chat_template` (from `tokenizer_config.json`), jingshe renders it with a sandboxed Jinja2 environment exposing `messages`, `tools`, `enable_thinking`, `add_generation_prompt`, and `raise_exception`. Render failures return 400.
+- Without a template, a backend-neutral ChatML fallback is used. It is not a guess at another model family's control tokens; configure a model whose tokenizer understands ChatML when using it.
+- Function tools are supported with omitted/`auto`/`none` choice. Forced tool selection returns 400. Unsupported optional fields such as `parallel_tool_calls` are ignored.
+- Thinking is enabled only for a model whose template mentions `enable_thinking`; `enable_thinking`, `chat_template_kwargs.enable_thinking`, or a `reasoning_effort` other than `none` can request it. Reasoning is separated into `reasoning_content` (OpenAI) or a `thinking` block (Anthropic), never mixed into normal text.
+- Output is parsed incrementally: client stop sequences (up to four non-empty strings) are matched across token boundaries and removed; `<think>…</think>` is split into reasoning; `<tool_call>{"name":...,"arguments":...}</tool_call>` becomes a function call (fragmented input works; object arguments are serialized as JSON). Malformed tool JSON stays ordinary text. A matched stop cancels and drains the underlying stream.
 
-## POST /v1/chat/completions
+## Sampling
 
-Request fields (unlisted fields are ignored, so clients can send extras):
+All generation APIs share these fields (default → range/meaning):
 
-| Field | Type | Default | Notes |
-| --- | --- | --- | --- |
-| `model` | string | required | Model alias |
-| `messages` | array | required | `{role, content}` list; a missing `role` is treated as `user` |
-| `max_tokens` | int \| null | `256` | Minimum 1; `null` uses the default |
-| `temperature` | float | `0.7` | Passed to the backend |
-| `top_p` | float | `1.0` | Passed to the backend |
-| `stop` | string \| array \| null | `null` | Stop sequences, both spellings accepted |
-| `stream` | bool | `false` | Use SSE |
+| Field | Default → range / meaning |
+| --- | --- |
+| `max_tokens` | Chat 256, Completions 16, Messages 1024; `1..1000000`. Chat's `max_completion_tokens` takes precedence |
+| `temperature` | `0.7`, `0..5`; `0` is greedy and still applies bias and penalties |
+| `top_p` | `1.0`, `0..1`; `0` or `1` disables nucleus truncation |
+| `top_k` | `0` off, `0..1000000`; `0` keeps every finite logit |
+| `min_p` | `0`, `0..1`; relative to the largest surviving probability |
+| `repetition_penalty`, `presence_penalty`, `frequency_penalty` | `1.0`, `0`, `0`; repetition `(0,10]`, presence/frequency `[-2,2]` |
+| `penalty_last_n` | `64`, `-1..1000000`; history window including prompt and generated tokens, `-1` disables penalties |
+| `seed` | unset; `0..2^64-1`, Philox sampling seed; random per request when omitted |
+| `logit_bias` | `null`; `{"<token_id>": bias}`, non-negative integer ids and bias `[-100,100]`, added to raw logits |
+| `logprobs`, `top_logprobs` | `false`, `0`; logprobs is bool or integer `0..20`; top count `0..20` and requires logprobs |
+| `tfs`, `typical` | `0`, `0..1`; tail-free / locally typical sampling (advanced) |
+| `top_a` | `0`, `0..1`; cut below `top_a * p_max²` (advanced) |
+| `xtc_probability`, `xtc_threshold` | `0`, `0.1`; probability `0..1`, threshold `0..0.5` (advanced) |
+| `dynatemp_min`, `dynatemp_max`, `dynatemp_exponent` | `0`, `0`, `1`; min/max `0..5`, exponent `0..10`; temperature from normalized entropy (advanced) |
+| `smoothing_factor`, `smoothing_curve` | `0`, `1`; factor `0..10`, curve `0..2`; logit smoothing after temperature (advanced) |
+| `stop` | String or list; Messages also has `stop_sequences`; at most four total |
 
-### Non-streaming response
+**Advanced rule:** if any of `top_a`, `tfs`, `typical`, XTC, dynatemp, or smoothing is enabled, `top_k` must be in `1..64`. A positive `dynatemp_min` requires positive `dynatemp_max >= dynatemp_min`.
 
-```json
-{
-  "id": "chatcmpl-3f9c1a...",
-  "object": "chat.completion",
-  "created": 1797691410,
-  "model": "qwen3",
-  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "..." }, "finish_reason": "stop" } ],
-  "usage": { "prompt_tokens": 0, "completion_tokens": 12, "total_tokens": 12 }
-}
-```
+The native chain follows basalt's host sampler: raw head logits → logit bias → penalties when history exists → greedy exit for temperature ≤0 → top-k ordering → top-a → TFS → typical → top-p → min-p → dynamic temperature/temperature → smoothing → XTC → categorical draw. Top-p and min-p do not affect greedy selection. XTC and the final pick use distinct Philox purpose tags. `logprobs` always describes the **untouched raw head logits** (natural log-softmax including filtered tokens), so sampling parameters do not change it.
 
-`usage` is a placeholder: `prompt_tokens` is always 0 and `completion_tokens` approximates whitespace splitting. Do not bill or rate-limit on it until a tokenizer lands.
+Limits: `n` must be 1; `best_of` must be omitted or 1; `suffix` is unsupported; Chat `response_format` accepts text/default only; Anthropic supports text/tool_use blocks and thinking output, while `budget_tokens` is accepted metadata and does not impose a separate limit.
 
-### Streaming response
+## Non-streaming responses
 
-With `stream: true` the response is `text/event-stream`, one line per piece:
+- **OpenAI Chat:** `choices[0]` has `index:0`, `message:{role:"assistant", content, ...}`, and `finish_reason` (`stop`, `length`, or `tool_calls`). Optional message fields are `reasoning_content` and `tool_calls:[{id,type:"function",function:{name,arguments}}]`. With logprobs, `choices[0].logprobs.content` is `[{token,bytes,logprob,top_logprobs:[{token,bytes,logprob}]}]`. The envelope also has `usage`, `timings`, `id`, `created`, and `model`.
+- **OpenAI Completions:** `choices[0]` is `{text,index,finish_reason,logprobs}`. `echo:true` prepends the prompt. Logprobs contain `tokens`, `token_logprobs`, `top_logprobs`, and `text_offset`; it is null when not requested.
+- **Anthropic Messages:** `{id:"msg_…",type:"message",role:"assistant",model,content:[...],stop_reason,stop_sequence,usage}`. Blocks are `thinking:{type,thinking,signature}`, `text:{type,text}`, or `tool_use:{type,id,name,input}`. `stop_reason` is `end_turn`, `max_tokens`, `stop_sequence`, or `tool_use`.
 
-```
-data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":1797691410,"model":"qwen3","choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+`timings` reports prompt/decode token counts, prefill/decode milliseconds, prefill/decode rates, and time to first token. Usage uses tokenizer/kernel counts (`native`, `mock`); OpenAI adds `prompt_tokens_details.cached_tokens` and `completion_tokens_details.reasoning_tokens` (normally zero cached tokens; reasoning tokens count text events carrying reasoning). Anthropic maps these to `input_tokens` / `output_tokens` and optional `cache_read_input_tokens`.
 
-data: {...,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+## SSE streaming
 
-data: [DONE]
-```
+- Chat emits an initial assistant role delta, content/reasoning deltas, or one tool-call delta with complete name and arguments; then a finish chunk, optional usage-only chunk with empty choices when `stream_options.include_usage` is true, and `data: [DONE]`.
+- Completions emits text-completion chunk objects per fragment with the same finish/usage/`[DONE]` convention.
+- Messages emits `message_start`, `content_block_start`, `content_block_delta` (`text_delta`, `thinking_delta`, or `input_json_delta`), `content_block_stop`, `message_delta` with stop reason and output tokens, then `message_stop`.
+- Errors after headers become SSE error frames. Client disconnect releases the slot and records cancellation; native generation stops cooperatively when it observes the cancel signal.
 
-If the backend fails mid-stream, an `{"error":{"message":...,"type":"server_error"}}` line is emitted before the terminator — the status code is already 200, so the error can only be read from the stream.
+## Lifecycle controls
 
-## Error codes
+Body fields (optional): `model` (omit for every model), and `unload` (pause only).
 
-| Status | Trigger | Body |
+| Path | Success response and effect |
+| --- | --- |
+| `POST /pause` | `{status:"paused",model,paused,unloaded}`; `unload:true` pauses then unloads idle models and resumes admission if unloading fails |
+| `POST /wake` | `{status:"awake",model,woken,paused}`; clears asleep and paused state without eagerly loading |
+| `POST /sleep` | `{status:"asleep",model,models}`; closes idle loaded models and marks them asleep; 409 if busy, 503 if not loaded |
+| `POST /load`, `/v1/load`, `/models/load` | `{status:"loaded",model}`; model required; asleep returns 503 until woken |
+| `POST /unload`, `/v1/unload`, `/models/unload` | `{status:"unloaded",model,models}`; busy returns 409 |
+
+## Errors
+
+OpenAI paths return `{"error":{"message","type","param":null,"code"}}`; Anthropic paths return `{"type":"error","error":{"type","message"}}`.
+
+| Status | Type / code | Cause |
 | --- | --- | --- |
-| 401 | `api-keys` configured and the token is missing or unmatched | `{"detail":"invalid api key"}` |
-| 404 | `model` alias not in the config | `{"detail":"unknown model 'nope'; configured: qwen3"}` |
-| 422 | Body fails schema validation (missing `model`, `max_tokens: 0`, …) | FastAPI default validation error |
-| 503 | Model load failed (openvino missing, path absent, compile failure) | `{"detail":"<reason>"}` |
-| 500 | Any other `JingsheError` | `{"error":{"message":"...","type":"server_error"}}` |
+| 400 | `invalid_request_error`, optionally `context_length_exceeded` | Invalid body, template/tool error, context exceeded, tokenizer unavailable |
+| 401 | `invalid_request_error` | Missing or invalid API key |
+| 404 | `not_found_error`, `model_not_found` | Unconfigured model |
+| 409 | `model_busy` | Closing a model with active or waiting requests |
+| 429 | `rate_limit_error`, `queue_full` | `max-queue` waiting requests reached (`Retry-After: 1`) |
+| 503 | `model_paused`, `queue_timeout`, or server error | Paused/asleep model, queue timeout, load failure (`Retry-After` on 429/503) |
+| 500 | `server_error` | Native inference or internal failure |
+| 499 | internal `cancelled` only | Client disconnect/cancellation; not normally sent as an HTTP response |
 
-Note the two body shapes: `HTTPException` raised in a route yields `{"detail": ...}`, while the global handler yields `{"error": {...}}`. Clients should tolerate both.
+## Metrics
 
-503 is retryable in principle (install openvino and restart), 404 is not (wrong alias). But **load failures are cached by the `Engine`**: retrying the same alias in the same process returns the cached error, so a restart is required.
-
-## Examples
-
-```powershell
-$body = '{"model":"qwen3","messages":[{"role":"user","content":"hello"}],"max_tokens":64}'
-Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -ContentType 'application/json' -Body $body
-```
-
-```sh
-curl -sS http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' -H "Authorization: Bearer ***" \
-  -d '{"model":"qwen3","messages":[{"role":"user","content":"hi"}],"stream":true}'
-```
-
-The OpenAI SDK works against this service: `base_url="http://127.0.0.1:8080/v1"` and `api_key` set to one of the configured keys.
-
-## Known limits
-
-- Only `/v1/chat/completions`; no embeddings, completions, or Anthropic compatibility layer.
-- `finish_reason` is always `stop`; `max_tokens` truncation does not currently report `length`.
-- No request queueing, batching, or metrics endpoint.
-- Multi-turn prompt assembly uses the backend default (`role: content` per line); there is no chat template.
+JSON `/metrics` returns `{counters,histograms,gauges,health,uptime_seconds}`; text mode exposes counter samples, histogram buckets/sums/counts, and typed gauges. Counters: `jingshe_requests_finished_total{model_name,finished_reason}`, `jingshe_prompt_tokens_total`, `jingshe_generation_tokens_total`, `jingshe_reasoning_tokens_total`, `jingshe_request_errors_total{error_type}`. Histograms (seconds or tokens/s): `jingshe_request_queue_time_seconds`, `jingshe_request_duration_seconds`, `jingshe_time_to_first_token_seconds`, `jingshe_time_per_output_token_seconds`, `jingshe_prefill_seconds`, `jingshe_decode_seconds`, `jingshe_prefill_tokens_per_second`, `jingshe_decode_tokens_per_second`. Gauges: `jingshe_requests_running`, `jingshe_requests_waiting`, `jingshe_request_slots`, `jingshe_model_state{model_name,state}`, `jingshe_max_context_tokens{model_name}`. Counters live in process memory and reset on restart.

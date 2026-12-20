@@ -23,7 +23,9 @@ def test_chat_completion():
         body = {"model": "tiny", "messages": [{"role": "user", "content": "hi"}]}
         data = c.post("/v1/chat/completions", json=body).json()
         assert data["model"] == "tiny"
-        assert "echo: hi" in data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"]
+        assert "[mock:tiny] echo: " in content
+        assert "<|im_start|>user" in content and "hi" in content
         assert data["choices"][0]["finish_reason"] == "stop"
 
 
@@ -38,7 +40,10 @@ def test_chat_completion_stream():
 
 def test_unknown_model_is_404():
     with client() as c:
-        response = c.post("/v1/chat/completions", json={"model": "nope", "messages": []})
+        response = c.post(
+            "/v1/chat/completions",
+            json={"model": "nope", "messages": [{"role": "user", "content": "hi"}]},
+        )
         assert response.status_code == 404
 
 

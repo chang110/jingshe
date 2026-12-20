@@ -5,7 +5,10 @@
 
 #include <functional>
 #include <memory>
+#include <cstdint>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace jingshe {
@@ -23,16 +26,88 @@ struct GenerationParams {
   float temperature{0.7f};
   float top_p{1.0f};
   std::vector<std::string> stop;
+  // Sampling chain (ported from jesdga95/basalt's sampler). Values are
+  // validated by the Python request layer; the kernel assumes sane ranges.
+  int top_k{0};                       // 0 / -1 / >= vocab: off
+  float min_p{0.0f};                  // 0: off
+  float repetition_penalty{1.0f};     // 1: off
+  float presence_penalty{0.0f};
+  float frequency_penalty{0.0f};
+  int penalty_last_n{64};             // 0: penalties disabled
+  int64_t seed{-1};                   // < 0: seed from entropy
+  std::map<uint32_t, float> logit_bias;
+  float tfs{0.0f};                    // 0 or 1: off (needs top_k 1..64)
+  float typical{0.0f};                // 0 or 1: off (needs top_k 1..64)
+  float top_a{0.0f};                  // 0: off (needs top_k 1..64)
+  float xtc_probability{0.0f};
+  float xtc_threshold{0.1f};
+  float dynatemp_min{0.0f};
+  float dynatemp_max{0.0f};
+  float dynatemp_exponent{1.0f};
+  float smoothing_factor{0.0f};
+  float smoothing_curve{1.0f};
+  bool logprobs{false};
+  int top_logprobs{0};
+  int max_context{4096};
+  std::vector<int64_t> eos_token_ids;
 };
 
 using TokenCallback = std::function<bool(const std::string&)>;
 
+// One generated token with its raw-distribution log probabilities. `text` is
+// the incremental, UTF-8-stable suffix since the previous event.
+struct TokenEvent {
+  std::string text;
+  int64_t id{-1};
+  float logprob{0.0f};
+  std::vector<std::pair<int64_t, float>> top_logprobs;
+};
+
+struct GenerationResult {
+  bool ok{true};
+  bool cancelled{false};
+  std::string finish_reason{"stop"};  // stop | length | cancelled | error
+  std::string error;
+  int prompt_tokens{0};
+  int completion_tokens{0};
+  double prefill_ms{0.0};
+  double decode_ms{0.0};
+  double ttft_ms{0.0};
+};
+
+using TokenEventCallback = std::function<bool(const TokenEvent&)>;
+
 class Model {
  public:
   virtual ~Model() = default;
-  // Returns false if the callback asked to stop.
+  // Legacy text-only entry point. Returns false if the callback asked to stop.
   virtual bool generate(const std::string& prompt, const GenerationParams& params,
                         const TokenCallback& on_token) = 0;
+  // Detailed entry point used by the service. The default adapts backends
+  // that only implement legacy generate().
+  virtual GenerationResult generate_detailed(const std::string& prompt, const GenerationParams& params,
+                                             const TokenEventCallback& on_token) {
+    GenerationResult result;
+    std::string full;
+    result.ok = generate(prompt, params, [&](const std::string& text) {
+      full += text;
+      TokenEvent event;
+      event.text = text;
+      if (!on_token(event)) {
+        result.cancelled = true;
+        return false;
+      }
+      return true;
+    });
+    result.finish_reason = result.cancelled ? "cancelled" : (result.ok ? "stop" : "error");
+    result.prompt_tokens = static_cast<int>(prompt.size());
+    result.completion_tokens = static_cast<int>(full.size());
+    return result;
+  }
+  // Optional tokenizer surface. Backends without a tokenizer return empty
+  // results; the service layer checks capabilities before exposing endpoints.
+  virtual std::vector<int64_t> tokenize(const std::string&) { return {}; }
+  virtual std::string detokenize(const std::vector<int64_t>&) { return {}; }
   virtual void close() {}
 };
 

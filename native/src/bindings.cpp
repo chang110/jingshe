@@ -3,9 +3,11 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
-#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "jingshe/backend.h"
@@ -19,25 +21,148 @@ struct PyGenerationParams {
   float temperature = 0.7f;
   float top_p = 1.0f;
   std::vector<std::string> stop;
+  int top_k = 0;
+  float min_p = 0.0f;
+  float repetition_penalty = 1.0f;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  int penalty_last_n = 64;
+  int64_t seed = -1;
+  std::map<uint32_t, float> logit_bias;
+  float tfs = 0.0f;
+  float typical = 0.0f;
+  float top_a = 0.0f;
+  float xtc_probability = 0.0f;
+  float xtc_threshold = 0.1f;
+  float dynatemp_min = 0.0f;
+  float dynatemp_max = 0.0f;
+  float dynatemp_exponent = 1.0f;
+  float smoothing_factor = 0.0f;
+  float smoothing_curve = 1.0f;
+  bool logprobs = false;
+  int top_logprobs = 0;
+  int max_context = 4096;
+  std::vector<int64_t> eos_token_ids;
 };
 
 jingshe::GenerationParams to_cpp(const PyGenerationParams& p) {
-  return jingshe::GenerationParams{p.max_tokens, p.temperature, p.top_p, p.stop};
+  jingshe::GenerationParams out;
+  out.max_tokens = p.max_tokens;
+  out.temperature = p.temperature;
+  out.top_p = p.top_p;
+  out.stop = p.stop;
+  out.top_k = p.top_k;
+  out.min_p = p.min_p;
+  out.repetition_penalty = p.repetition_penalty;
+  out.presence_penalty = p.presence_penalty;
+  out.frequency_penalty = p.frequency_penalty;
+  out.penalty_last_n = p.penalty_last_n;
+  out.seed = p.seed;
+  out.logit_bias = p.logit_bias;
+  out.tfs = p.tfs;
+  out.typical = p.typical;
+  out.top_a = p.top_a;
+  out.xtc_probability = p.xtc_probability;
+  out.xtc_threshold = p.xtc_threshold;
+  out.dynatemp_min = p.dynatemp_min;
+  out.dynatemp_max = p.dynatemp_max;
+  out.dynatemp_exponent = p.dynatemp_exponent;
+  out.smoothing_factor = p.smoothing_factor;
+  out.smoothing_curve = p.smoothing_curve;
+  out.logprobs = p.logprobs;
+  out.top_logprobs = p.top_logprobs;
+  out.max_context = p.max_context;
+  out.eos_token_ids = p.eos_token_ids;
+  return out;
+}
+
+// Returns true to continue, false when Python explicitly returned False.
+// A None return (e.g. list.append) counts as "keep going".
+bool truthy_continue(const py::object& value) {
+  if (value.is_none()) return true;
+  return py::cast<bool>(value);
 }
 
 class PyModel {
  public:
   explicit PyModel(std::unique_ptr<jingshe::Model> model) : model_(std::move(model)) {}
 
-  // Runs generation, invoking on_token for each produced token. Returns false
-  // if the backend stopped early (callback asked to stop or backend failure).
+  // Legacy text-only entry point. The GIL is released while C++ infers; the
+  // callback briefly reacquires it for each produced token.
   bool generate(const std::string& prompt, const PyGenerationParams& params, const py::function& on_token) {
-    py::gil_scoped_acquire gil;
-    return model_->generate(prompt, to_cpp(params), [&](const std::string& token) {
-      on_token(token);
-      return true;
-    });
+    std::string cb_error;
+    bool callback_failed = false;
+    bool ok = false;
+    {
+      py::gil_scoped_release release;
+      ok = model_->generate(prompt, to_cpp(params), [&](const std::string& token) {
+        py::gil_scoped_acquire gil;
+        try {
+          return truthy_continue(on_token(token));
+        } catch (const py::error_already_set& e) {
+          cb_error = e.what();
+          callback_failed = true;
+          return false;
+        } catch (const std::exception& e) {
+          cb_error = e.what();
+          callback_failed = true;
+          return false;
+        }
+      });
+    }
+    if (callback_failed) throw std::runtime_error("on_token callback failed: " + cb_error);
+    return ok;
   }
+
+  // Full sampler + per-token logprobs/timings. Returns a dict; token callback
+  // receives {"text", "id", "logprob", "top_logprobs": [(id, logprob), ...]}.
+  py::dict generate_detailed(const std::string& prompt, const PyGenerationParams& params,
+                             const py::function& on_token) {
+    jingshe::GenerationResult result;
+    std::string cb_error;
+    {
+      py::gil_scoped_release release;
+      result = model_->generate_detailed(prompt, to_cpp(params), [&](const jingshe::TokenEvent& event) {
+        py::gil_scoped_acquire gil;
+        try {
+          py::dict payload;
+          payload["text"] = event.text;
+          payload["id"] = event.id;
+          payload["logprob"] = event.logprob;
+          py::list top;
+          for (const auto& [id, lp] : event.top_logprobs) top.append(py::make_tuple(id, lp));
+          payload["top_logprobs"] = top;
+          return truthy_continue(on_token(payload));
+        } catch (const py::error_already_set& e) {
+          cb_error = e.what();
+          return false;
+        } catch (const std::exception& e) {
+          cb_error = e.what();
+          return false;
+        }
+      });
+    }
+    if (!cb_error.empty()) {
+      result.ok = false;
+      result.finish_reason = "error";
+      result.error = "on_token callback failed: " + cb_error;
+    }
+    py::dict out;
+    out["ok"] = result.ok;
+    out["cancelled"] = result.cancelled;
+    out["finish_reason"] = result.finish_reason;
+    out["error"] = result.error;
+    out["prompt_tokens"] = result.prompt_tokens;
+    out["completion_tokens"] = result.completion_tokens;
+    out["prefill_ms"] = result.prefill_ms;
+    out["decode_ms"] = result.decode_ms;
+    out["ttft_ms"] = result.ttft_ms;
+    return out;
+  }
+
+  std::vector<int64_t> tokenize(const std::string& text) { return model_->tokenize(text); }
+
+  std::string detokenize(const std::vector<int64_t>& ids) { return model_->detokenize(ids); }
 
   void close() { model_->close(); }
 
@@ -85,10 +210,35 @@ PYBIND11_MODULE(jingshe_kernel, m) {
       .def_readwrite("max_tokens", &PyGenerationParams::max_tokens)
       .def_readwrite("temperature", &PyGenerationParams::temperature)
       .def_readwrite("top_p", &PyGenerationParams::top_p)
-      .def_readwrite("stop", &PyGenerationParams::stop);
+      .def_readwrite("stop", &PyGenerationParams::stop)
+      .def_readwrite("top_k", &PyGenerationParams::top_k)
+      .def_readwrite("min_p", &PyGenerationParams::min_p)
+      .def_readwrite("repetition_penalty", &PyGenerationParams::repetition_penalty)
+      .def_readwrite("presence_penalty", &PyGenerationParams::presence_penalty)
+      .def_readwrite("frequency_penalty", &PyGenerationParams::frequency_penalty)
+      .def_readwrite("penalty_last_n", &PyGenerationParams::penalty_last_n)
+      .def_readwrite("seed", &PyGenerationParams::seed)
+      .def_readwrite("logit_bias", &PyGenerationParams::logit_bias)
+      .def_readwrite("tfs", &PyGenerationParams::tfs)
+      .def_readwrite("typical", &PyGenerationParams::typical)
+      .def_readwrite("top_a", &PyGenerationParams::top_a)
+      .def_readwrite("xtc_probability", &PyGenerationParams::xtc_probability)
+      .def_readwrite("xtc_threshold", &PyGenerationParams::xtc_threshold)
+      .def_readwrite("dynatemp_min", &PyGenerationParams::dynatemp_min)
+      .def_readwrite("dynatemp_max", &PyGenerationParams::dynatemp_max)
+      .def_readwrite("dynatemp_exponent", &PyGenerationParams::dynatemp_exponent)
+      .def_readwrite("smoothing_factor", &PyGenerationParams::smoothing_factor)
+      .def_readwrite("smoothing_curve", &PyGenerationParams::smoothing_curve)
+      .def_readwrite("logprobs", &PyGenerationParams::logprobs)
+      .def_readwrite("top_logprobs", &PyGenerationParams::top_logprobs)
+      .def_readwrite("max_context", &PyGenerationParams::max_context)
+      .def_readwrite("eos_token_ids", &PyGenerationParams::eos_token_ids);
 
   py::class_<PyModel>(m, "Model")
       .def("generate", &PyModel::generate)
+      .def("generate_detailed", &PyModel::generate_detailed)
+      .def("tokenize", &PyModel::tokenize)
+      .def("detokenize", &PyModel::detokenize)
       .def("close", &PyModel::close);
 
   py::class_<PyBackend>(m, "Backend")

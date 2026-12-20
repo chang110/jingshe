@@ -2,91 +2,89 @@
 
 ## Environment
 
-Python ≥ 3.11 is required (verified locally on 3.14.2). Dependencies are few: `fastapi`, `uvicorn`, `pydantic`; tests add `pytest` + `httpx`; OpenVINO is an optional extra.
+Python ≥ 3.11 is required (verified locally on 3.14). Runtime dependencies are `fastapi`, `uvicorn`, `pydantic`, and `jinja2`; tests add `pytest` and `httpx`; OpenVINO is the optional `openvino` extra. Native builds also require CMake ≥ 3.20, a C++20 compiler, `pybind11`, and an installed OpenVINO Runtime SDK.
 
 ```powershell
 uv venv .venv
-uv pip install -e ".[dev]"                    # mock path only
-uv pip install -e ".[dev,openvino]"           # when OpenVINO is needed
+uv pip install -e ".[dev]"                    # mock and pure-Python tests
+uv pip install -e ".[dev,openvino]"           # also Python OpenVINO for probing/compilation
 ```
 
-The package uses a `src/` layout and pytest's `pythonpath` already points at `src`, so tests run even without installing (`[tool.pytest.ini_options]` in `pyproject.toml`).
+The package uses a `src/` layout; `[tool.pytest.ini_options]` in `pyproject.toml` sets `pythonpath = ["src"]`, so tests also run without installing.
 
 ## Tests
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q          # full suite, about a second
-.venv\Scripts\python.exe -m pytest tests/test_api.py -q
+.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest tests/test_basalt_features.py -q
 ```
 
-Three files, one per layer:
+The suite currently has 25 tests and needs no NPU:
 
-| File | Covers |
+| File | Coverage |
 | --- | --- |
-| `tests/test_config.py` | Example config loads, alias defaults to the file stem, kebab-case mapping, unknown fields rejected |
-| `tests/test_engine.py` | Mock generation and streaming, unknown model error, duplicate alias rejected, `health()` loads nothing |
-| `tests/test_api.py` | `/health`, `/v1/models`, streaming and non-streaming chat, 404, auth |
+| `tests/test_config.py` | Example loads, alias defaults from model directory name, snake/kebab fields, unknown fields rejected |
+| `tests/test_engine.py` | Mock generation/streaming, unknown model, duplicate alias, `health()` loads nothing |
+| `tests/test_api.py` | Health/models, non-streaming chat and SSE, 404, authentication |
+| `tests/test_basalt_features.py` | Fragmented stop, thinking split, tool call parsing, custom templates, priority/gate timeout/full/pause/lease, sampling parameters/logprobs/usage/metrics, Anthropic and Completions, pause/wake/sleep/load/unload lifecycle, busy unload refusal |
+| `tests/test_kernel.py` | pybind11 mock backend contract; skipped when the extension is not built |
 
-Tests use `backend: "mock"`, so they need no device or third-party runtime and run anywhere, including CI. When the backend contract changes, these three files are the first regression net.
-
-`fastapi.testclient` prints a `StarletteDeprecationWarning` under newer httpx; that is an upstream deprecation notice, unrelated to this project.
+`fastapi.testclient` emits an upstream `StarletteDeprecationWarning` with newer `httpx`; this is unrelated to project code. Unit tests use `backend: "mock"`: they exercise HTTP, gate, parser, and metrics paths, not real model inference or numerical sampling equivalence.
 
 ## Native kernel
 
 ```powershell
-cmake -S native -B native/build               # builds the mock backend only
-cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON
-cmake --build native/build
-```
+# Static test library / mock kernel only
+cmake -S native -B native/build
+cmake --build native/build --config Release
 
-C++20. Without `JINGSHE_WITH_PYTHON` this produces the static library `libjingshe_kernel.a`. Without OpenVINO installed, CMake prints `OpenVINO kernel: disabled (...)` and skips `openvino_backend.cpp` instead of failing — deliberate, so a pure-Python environment can still build the mock kernel.
-
-The default `backend: "native"` needs the pybind11 extension module `jingshe_kernel` (install `pybind11` and the OpenVINO extra first; paths below assume the `.venv` layout and a local CMake with Visual Studio):
-
-```powershell
+# Full Python extension + OpenVINO (paths assume this checkout's .venv with pybind11 and OpenVINO SDK)
 $py = (Resolve-Path .venv\Scripts\python.exe).Path
 $site = (Resolve-Path .venv\Lib\site-packages).Path
 cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON -DJINGSHE_WITH_PYTHON=ON `
   -DPython3_EXECUTABLE="$py" `
   -DOpenVINO_DIR="$site\openvino\cmake" `
   -Dpybind11_DIR="$site\pybind11\share\cmake\pybind11"
-cmake --build native/build --config Release
+cmake --build native/build --config Release --parallel 8
 ```
 
-The artifact is `native/build/py/Release/jingshe_kernel*.pyd`; [engine/native.py](../../src/jingshe/engine/native.py) adds that directory to `sys.path` automatically, or point `PYTHONPATH` at it. `tests/test_kernel.py` skips when the module is not built (so only the mock kernel contract is covered); once built it exercises the binding on the `.venv` Python. Real NPU / CPU generation is not part of the automated suite (slow and device-dependent) and needs a manual smoke run.
+- C++20. With `JINGSHE_WITH_PYTHON=ON`, `pybind11_add_module` produces `jingshe_kernel*.pyd` (normally under `native/build/py/Release/`, depending on whether the generator is multi-config); otherwise a static `jingshe_kernel` library is built.
+- If OpenVINO is missing or `JINGSHE_WITH_OPENVINO` is off, only the mock backend builds and CMake prints `OpenVINO kernel: disabled (...)`; this allows an extension build on a development machine with no NPU.
+- `engine/native.py` adds the checkout's `native/build/py/Release` to the import path. Other build directories need `PYTHONPATH` or the `.pyd` on an import path.
+- Native validation has three levels: compile the binding and run the mock contract in `tests/test_kernel.py`; run the `native` backend on real hardware through a manual/controlled script; compare sampling against basalt's independent forward numerics. The latest sampling-chain corrections and `cmake --build ... --config Release` were build-verified, but the automated suite does not load a real NPU IR and the current C++ sampler has not been token-for-token compared with basalt on hardware. A release check should repeat a controlled hardware smoke run and report it separately, never infer it from pytest.
+- `native/build/` and local verification outputs are gitignored; keep temporary scripts/logs out of commits.
 
-`native/build/` is gitignored.
-
-## Troubleshooting with doctor
+## `doctor` troubleshooting
 
 ```powershell
 .venv\Scripts\jingshe.exe -c jingshe_config.json doctor
 ```
 
-One line per backend, one per model:
+Prints one `[ok] backend …` / `[fail] …` line per configured backend, then attempts each model and prints `[ok] model …` / `[fail] model …`. A missing/invalid config exits 2; any failed check exits 1. The example config's real model path must exist first; without an NPU/OpenVINO, set `backend: "mock"` to exercise the HTTP path.
 
-```
-[ok] backend mock: always available
-[ok] model tiny: loaded on NPU
-```
+| Output | Cause and handling |
+| --- | --- |
+| `jingshe_kernel module not built` | Extension is absent; build with the full command above and check `.pyd` ABI matches the interpreter |
+| `model 'x': load failed on NPU: …` / missing tokenizer IR | Package lacks `openvino_model.xml` or separate tokenizer/detokenizer IRs; check layout, try `CPU` first |
+| `model 'x': compile failed on NPU: Upper bounds are not specified` | Dynamic IR did not enter NPUW LLM mode; confirm device name contains `NPU`, matching plugin, or use `CPU` |
+| `openvino is not installed` / missing DLL | Python `openvino` or native SDK/runtime DLLs missing or off path; check `openvino/libs` and `openvino_tokenizers` |
+| `model 'x': ... exceeding max context` | Prompt tokens exceed `max-context`; raise the limit or shorten/template input |
+| `doctor` loads models | It occupies device/memory and exits afterward; for passive status use service `GET /health` |
 
-Common failures and fixes:
+## Runtime debugging
 
-| Output | Cause | Fix |
-| --- | --- | --- |
-| `openvino is not installed: No module named 'openvino'` | Extra not installed | `uv pip install -e ".[openvino]"` |
-| `no OpenVINO device` | Library present, no usable device | Check the NPU/GPU driver, or set `device` to `CPU` to validate the path first |
-| `model 'x': path not found: ...` | Wrong `model` path | Verify the path; relative paths resolve against the **working directory at startup** |
-| `model 'x': compile failed on NPU: ...` | Device/model/precision mismatch | Change `device` or lower `precision` |
-| `[fail] config not found: ...` | Config file missing (exit code 2) | Copy `jingshe_config.example.json` |
-
-Note that `doctor` really loads models (occupying device and memory); the process exit releases them. For status without the cost, use `GET /health`.
+- Start `jingshe -c <config> serve` with `backend: "mock"` and curl `/health`, `/v1/models`, `/slots`, `/status`, `/metrics` to isolate HTTP/config problems.
+- Mock throughput, tokenizer, and logprobs are synthetic placeholders; do not use them to claim model quality or sampling precision.
+- For gates inspect `/slots`: active/queued counts, slot task ids, wait queue, `admitted/timed_out/rejected_full`; `/metrics` adds latency histograms and error counters. Cancellation/race behavior is difficult for unit tests to cover exhaustively; changes in `runtime.py` deserve concurrent regression tests run repeatedly.
+- Native thread exceptions return through the queue to Python. When changing C++ return structures, update `native/src/bindings.cpp`, `engine/native.py`, `engine/base.py`, and all documentation mirrors.
 
 ## Before committing
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
-cmake -S native -B native/build && cmake --build native/build
+cmake --build native/build --config Release --parallel 8
+git diff --check
+git status --short
 ```
 
-When changing the contract in `engine/base.py` or `native/include/jingshe/backend.h`, change both sides and update the contract snippets in [docs/zh/backends.md](../zh/backends.md) / [docs/en/backends.md](backends.md).
+If the hardware path changed, record build configuration, device, model, prompt, parameters, output, and baseline for a fresh run. Do not label stale pre-change hardware measurements as current. When changing `engine/base.py` or the C++ contract in `native/include/jingshe/backend.h`, update both sides and the Chinese/English architecture, backend, API, config, and README docs together.

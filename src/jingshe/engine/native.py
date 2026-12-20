@@ -1,24 +1,31 @@
 """Native C++ kernel backend: generation runs inside jingshe_kernel (pybind11).
 
-This is the production path: the Python layer stays a thin HTTP shell while the
-autoregressive loop executes in C++ against OpenVINO. Falls back gracefully
-(the backend reports unavailable) when the kernel module has not been built.
+Production path: Python is the HTTP/queue/template shell while the autoregressive
+loop, sampling pipeline, logprobs and tokenizer run in C++ against OpenVINO.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import sys
 import threading
 from pathlib import Path
 
-from .base import Backend, GenerationParams, LoadedModel, ModelLoadError
+from .base import (
+    Backend,
+    GenerationParams,
+    GenerationResult,
+    GenerationStream,
+    LoadedModel,
+    ModelInferenceError,
+    ModelLoadError,
+    TokenEvent,
+)
 
 
 def _add_openvino_dll_dirs() -> None:
-    """OpenVINO ships runtime DLLs inside the wheel; make them discoverable
-    before importing jingshe_kernel, which links against openvino.dll."""
     try:
         import openvino
     except ImportError:
@@ -28,16 +35,13 @@ def _add_openvino_dll_dirs() -> None:
         try:
             os.add_dll_directory(str(libs))
         except (OSError, AttributeError):
-            pass  # non-Windows, or DLLs already resolvable via PATH
+            pass
 
 
 _add_openvino_dll_dirs()
 
+
 def _register_tokenizers_extension() -> None:
-    """openvino_tokenizer IR uses extension ops (SpecialTokensSplit etc.)
-    registered by the openvino_tokenizers shared library. openvino.genai
-    locates it via OPENVINO_TOKENIZERS_PATH_GENAI; follow the same convention
-    so the C++ kernel can register it before reading the tokenizer IR."""
     if os.environ.get("OPENVINO_TOKENIZERS_PATH_GENAI"):
         return
     try:
@@ -45,12 +49,8 @@ def _register_tokenizers_extension() -> None:
     except ImportError:
         return
     lib_dir = Path(openvino_tokenizers.__file__).parent / "lib"
-    if sys.platform == "win32":
-        name = "openvino_tokenizers.dll"
-    elif sys.platform == "darwin":
-        name = "libopenvino_tokenizers.dylib"
-    else:
-        name = "libopenvino_tokenizers.so"
+    name = "openvino_tokenizers.dll" if sys.platform == "win32" else (
+        "libopenvino_tokenizers.dylib" if sys.platform == "darwin" else "libopenvino_tokenizers.so")
     lib = lib_dir / name
     if lib.is_file():
         os.environ["OPENVINO_TOKENIZERS_PATH_GENAI"] = str(lib)
@@ -58,18 +58,20 @@ def _register_tokenizers_extension() -> None:
 
 _register_tokenizers_extension()
 
+
 def _import_kernel():
     try:
         import jingshe_kernel
+
         return jingshe_kernel
     except ImportError:
         pass
-    # Development fallback: the locally built module next to the source tree.
     build_py = Path(__file__).resolve().parents[3] / "native" / "build" / "py" / "Release"
     if build_py.is_dir() and str(build_py) not in sys.path:
         sys.path.insert(0, str(build_py))
         try:
             import jingshe_kernel
+
             return jingshe_kernel
         except ImportError:
             return None
@@ -78,51 +80,188 @@ def _import_kernel():
 
 try:
     _kernel = _import_kernel()
-except ImportError:  # kernel not built yet; backend reports unavailable
+except ImportError:
     _kernel = None
 
 
-class NativeModel(LoadedModel):
-    """Wraps a C++ kernel model; streams tokens through a queue."""
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
-    def __init__(self, name: str, device: str, py_model):
-        super().__init__(name, "native", device)
-        self._py = py_model
 
-    def _to_cpp_params(self, params: GenerationParams):
-        gp = _kernel.GenerationParams()
-        gp.max_tokens = params.max_tokens
-        gp.temperature = params.temperature
-        gp.top_p = params.top_p
-        gp.stop = list(params.stop)
-        return gp
+def read_model_metadata(model_path: str) -> dict:
+    """Read model-package facts used by templates, context limits and EOS."""
+    root = Path(model_path)
+    directory = root if root.is_dir() else root.parent
+    config = _read_json(directory / "config.json")
+    generation = _read_json(directory / "generation_config.json")
+    tokenizer = _read_json(directory / "tokenizer_config.json")
+    eos: list[int] = []
+    for source in (config.get("eos_token_id"), generation.get("eos_token_id")):
+        values = source if isinstance(source, list) else [source]
+        for value in values:
+            if isinstance(value, int) and value not in eos:
+                eos.append(value)
+    max_context = config.get("max_position_embeddings")
+    return {
+        "max_context": max_context if isinstance(max_context, int) else 4096,
+        "eos_token_ids": tuple(eos),
+        "bos_token_id": config.get("bos_token_id") if isinstance(config.get("bos_token_id"), int) else None,
+        "chat_template": tokenizer.get("chat_template") if isinstance(tokenizer.get("chat_template"), str) else "",
+        "model_type": config.get("model_type", ""),
+        "thinking": bool("enable_thinking" in tokenizer.get("chat_template", "")),
+    }
 
-    def generate(self, prompt: str, params: GenerationParams) -> str:
-        return "".join(self.stream(prompt, params))
 
-    def stream(self, prompt: str, params: GenerationParams):
+def _to_cpp_params(params: GenerationParams):
+    gp = _kernel.GenerationParams()
+    for name in (
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "penalty_last_n",
+        "seed",
+        "tfs",
+        "typical",
+        "top_a",
+        "xtc_probability",
+        "xtc_threshold",
+        "dynatemp_min",
+        "dynatemp_max",
+        "dynatemp_exponent",
+        "smoothing_factor",
+        "smoothing_curve",
+        "logprobs",
+        "top_logprobs",
+    ):
+        setattr(gp, name, getattr(params, name))
+    gp.stop = list(params.stop)
+    gp.logit_bias = {int(k): float(v) for k, v in params.logit_bias.items()}
+    return gp
+
+
+class _NativeStream(GenerationStream):
+    """Consumes the C++ detailed stream through a thread-safe queue."""
+
+    def __init__(self, model: "NativeModel", prompt: str, params: GenerationParams):
+        super().__init__()
+        self._model = model
+        self._prompt = prompt
+        self._params = params
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def __iter__(self):
         q: queue.Queue = queue.Queue()
+        logged = self._params.logprobs
+        max_ctx = self._model.max_context
 
-        def on_token(token: str) -> None:
-            q.put(("tok", token))
+        def on_event(payload: dict) -> bool:
+            if self._cancel.is_set():
+                return False
+            if logged:
+                top = tuple((int(i), float(v)) for i, v in payload.get("top_logprobs", ()))
+                event = TokenEvent(
+                    text=payload["text"],
+                    id=int(payload["id"]),
+                    logprob=float(payload["logprob"]),
+                    top_logprobs=top[: self._params.top_logprobs] if self._params.top_logprobs > 0 else (),
+                )
+            else:
+                event = TokenEvent(text=payload["text"], id=int(payload["id"]))
+            q.put(("ev", event))
+            return True
 
         def run() -> None:
             try:
-                self._py.generate(prompt, self._to_cpp_params(params), on_token)
-            except Exception as exc:  # noqa: BLE001 - surfaced as ModelLoadError
+                gp = self._kernel_params()
+                if gp.eos_token_ids is None or len(gp.eos_token_ids) == 0:
+                    gp.eos_token_ids = list(self._model.eos_token_ids)
+                raw = self._model._py.generate_detailed(self._prompt, gp, on_event)
+                q.put(("done", raw))
+            except BaseException as exc:  # noqa: BLE001 - delivered to consumer
                 q.put(("err", exc))
-            finally:
-                q.put(("done", None))
 
-        threading.Thread(target=run, daemon=True).start()
+        self._thread = threading.Thread(target=run, name="jingshe-native-decode", daemon=True)
+        self._thread.start()
         while True:
             kind, payload = q.get()
-            if kind == "tok":
+            if kind == "ev":
                 yield payload
             elif kind == "err":
-                raise ModelLoadError(str(payload))
+                raise ModelInferenceError(f"native kernel failed: {payload}") from payload
             else:
+                raw = payload
                 break
+        self.result = GenerationResult(
+            ok=bool(raw.get("ok", False)),
+            cancelled=bool(raw.get("cancelled", False)),
+            finish_reason=str(raw.get("finish_reason", "error")),
+            error=str(raw.get("error", "")),
+            prompt_tokens=int(raw.get("prompt_tokens", 0)),
+            completion_tokens=int(raw.get("completion_tokens", 0)),
+            prefill_ms=float(raw.get("prefill_ms", 0.0)),
+            decode_ms=float(raw.get("decode_ms", 0.0)),
+            ttft_ms=float(raw.get("ttft_ms", 0.0)),
+        )
+        if self._cancel.is_set():
+            self.result.cancelled = True
+            self.result.finish_reason = "cancelled"
+        if not self.result.ok:
+            error = self.result.error or "native generation failed"
+            if "exceeding max context" in error:
+                from .base import ContextLengthError
+
+                raise ContextLengthError(error)
+            raise ModelInferenceError(error)
+
+    def _kernel_params(self):
+        gp = _to_cpp_params(self._params)
+        gp.max_context = self._model.max_context
+        gp.eos_token_ids = list(self._model.eos_token_ids)
+        return gp
+
+
+class NativeModel(LoadedModel):
+    tokenizer_capable = True
+
+    def __init__(self, name: str, device: str, py_model, metadata: dict | None = None):
+        super().__init__(name, "native", device)
+        self._py = py_model
+        meta = metadata or {}
+        self.max_context = int(meta.get("max_context", 4096))
+        self.eos_token_ids: tuple[int, ...] = tuple(meta.get("eos_token_ids", ()))
+        self.chat_template: str = str(meta.get("chat_template", ""))
+        self.model_type: str = str(meta.get("model_type", ""))
+        self.thinking_capable: bool = bool(meta.get("thinking", False))
+
+    def generate(self, prompt: str, params: GenerationParams) -> str:
+        stream = self.stream_detailed(prompt, params)
+        return "".join(event.text for event in stream)
+
+    def stream(self, prompt: str, params: GenerationParams):
+        for event in self.stream_detailed(prompt, params):
+            if event.text:
+                yield event.text
+
+    def stream_detailed(self, prompt: str, params: GenerationParams) -> GenerationStream:
+        return _NativeStream(self, prompt, params)
+
+    def tokenize(self, text: str) -> list[int]:
+        return list(self._py.tokenize(text))
+
+    def detokenize(self, ids: list[int]) -> str:
+        return self._py.detokenize([int(i) for i in ids])
 
     def close(self) -> None:
         self._py.close()
@@ -130,7 +269,6 @@ class NativeModel(LoadedModel):
 
 class NativeBackend(Backend):
     name = "native"
-
     _cpp_backend = None
 
     def _get_cpp_backend(self):
@@ -153,4 +291,11 @@ class NativeBackend(Backend):
             py_model = self._get_cpp_backend().load(config.model, config.name, config.device)
         except Exception as exc:  # noqa: BLE001
             raise ModelLoadError(f"model '{config.name}': {exc}") from exc
-        return NativeModel(config.name, config.device, py_model)
+        meta = read_model_metadata(config.model)
+        # Explicit service configuration wins over package metadata.
+        if config.max_context:
+            meta["max_context"] = config.max_context
+        model = NativeModel(config.name, config.device, py_model, meta)
+        if config.max_context:
+            model.max_context = config.max_context
+        return model

@@ -19,6 +19,9 @@ class ModelConfig(BaseModel):
     precision: Literal["fp16", "fp32", "int8", "int4"] = "fp16"
     max_context: int = Field(default=4096, alias="max-context", ge=1, le=1_000_000)
     device_id: int = Field(default=0, alias="device-id")
+    max_num_seqs: int = Field(default=1, alias="max-num-seqs", ge=1, le=64)
+    max_queue: int = Field(default=0, alias="max-queue", ge=0, le=4096)
+    queue_timeout_ms: int = Field(default=30_000, alias="queue-timeout-ms", ge=0, le=86_400_000)
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 
@@ -31,6 +34,7 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
     api_keys: list[str] = Field(default_factory=list, alias="api-keys")
+    cors_origins: list[str] = Field(default_factory=list, alias="cors-origins")
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 
@@ -40,6 +44,7 @@ class ServiceConfig(BaseModel):
     models: list[ModelConfig] = Field(default_factory=list)
     server: ServerConfig = Field(default_factory=ServerConfig)
     log_level: Literal["debug", "info", "warning", "error"] = Field(default="info", alias="log-level")
+    default_priority: int = Field(default=0, alias="default-priority", ge=-100, le=100)
 
     model_config = {"populate_by_name": True, "extra": "forbid"}
 

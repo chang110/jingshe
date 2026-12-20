@@ -2,91 +2,89 @@
 
 ## 环境
 
-要求 Python ≥ 3.11（本机验证于 3.14.2）。依赖很少：`fastapi`、`uvicorn`、`pydantic`；测试加 `pytest` + `httpx`；OpenVINO 是可选 extra。
+要求 Python ≥ 3.11（本机验证于 3.14）。运行时依赖：`fastapi`、`uvicorn`、`pydantic`、`jinja2`；测试加 `pytest`、`httpx`；OpenVINO 是可选的 `openvino` extra。原生构建还使用 CMake ≥ 3.20、支持 C++20 的编译器、`pybind11` 与本机已安装的 OpenVINO Runtime SDK。
 
 ```powershell
 uv venv .venv
-uv pip install -e ".[dev]"                    # 只跑 mock 链路
-uv pip install -e ".[dev,openvino]"           # 需要 OpenVINO 时
+uv pip install -e ".[dev]"                    # mock 与纯 Python 测试
+uv pip install -e ".[dev,openvino]"           # 另装 Python OpenVINO（探测/编译）
 ```
 
-包以 `src/` 布局安装，`pytest` 的 `pythonpath` 已指向 `src`，所以不装包也能跑测试（`pyproject.toml` 里 `[tool.pytest.ini_options]`）。
+包用 `src/` 布局；`pyproject.toml` 的 `[tool.pytest.ini_options]` 已设置 `pythonpath = ["src"]`，不安装也可跑测试。
 
 ## 测试
 
 ```powershell
-.venv\Scripts\python.exe -m pytest -q          # 全量，约 1 秒
-.venv\Scripts\python.exe -m pytest tests/test_api.py -q
+.venv\Scripts\python.exe -m pytest -q
+.venv\Scripts\python.exe -m pytest tests/test_basalt_features.py -q
 ```
 
-三个文件各管一层：
+当前套件 25 个用例，不需要 NPU：
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `tests/test_config.py` | 示例配置能加载、别名默认取文件名、kebab-case 映射、未知字段被拒 |
-| `tests/test_engine.py` | mock 生成与流式、未知模型报错、重复别名被拒、`health()` 不触发加载 |
-| `tests/test_api.py` | `/health`、`/v1/models`、非流式与流式聊天、404、鉴权 |
+| `tests/test_config.py` | 示例配置可加载、别名默认取模型目录名、snake/kebab 字段、未知字段拒绝 |
+| `tests/test_engine.py` | mock 生成/流式、未知模型、重复别名、`health()` 不加载 |
+| `tests/test_api.py` | 健康/模型列表、聊天非流式与 SSE、404、鉴权 |
+| `tests/test_basalt_features.py` | 跨片段 stop、thinking 分流、工具调用解析、自定义模板、优先级与门控超时/满队/暂停/租约、采样参数/logprobs/usage/metrics、Anthropic 与 Completions、暂停/唤醒/休眠/加载/卸载生命周期、忙卸载拒绝 |
+| `tests/test_kernel.py` | pybind11 mock 后端契约；扩展未构建时跳过 |
 
-测试用 `backend: "mock"`，不依赖任何设备或第三方库，CI 上可直接跑。改后端契约时，这三个文件是第一道回归网。
-
-`fastapi.testclient` 在新版 httpx 下会打一条 `StarletteDeprecationWarning`，是上游弃用提示，与本项目无关。
+`fastapi.testclient` 在新版 `httpx` 下会有上游 `StarletteDeprecationWarning`，与项目代码无关。单元测试用 `backend: "mock"`，证明 HTTP/队列/解析/指标链路，不等于真实模型推理或采样数值已经验证。
 
 ## 原生内核
 
 ```powershell
-cmake -S native -B native/build               # 只构建 mock 后端
-cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON
-cmake --build native/build
-```
+# 只构建 C++ 测试库 / mock 内核
+cmake -S native -B native/build
+cmake --build native/build --config Release
 
-不开启 `JINGSHE_WITH_PYTHON` 时产出静态库 `libjingshe_kernel.a`。没装 OpenVINO 时 CMake 打印 `OpenVINO kernel: disabled (...)` 并跳过 `openvino_backend.cpp`，不会报错——这是有意的，让纯 Python 环境也能构建 mock 内核。
-
-服务默认的 `backend: "native"` 需要 pybind11 扩展模块 `jingshe_kernel`（先装好 `pybind11` 和 OpenVINO extra；以下路径按 `.venv` 布局，用本机 CMake 与 Visual Studio 构建）：
-
-```powershell
+# 完整 Python 扩展 + OpenVINO（路径按本机 .venv；需已安装 pybind11 与 OpenVINO SDK）
 $py = (Resolve-Path .venv\Scripts\python.exe).Path
 $site = (Resolve-Path .venv\Lib\site-packages).Path
 cmake -S native -B native/build -DJINGSHE_WITH_OPENVINO=ON -DJINGSHE_WITH_PYTHON=ON `
   -DPython3_EXECUTABLE="$py" `
   -DOpenVINO_DIR="$site\openvino\cmake" `
   -Dpybind11_DIR="$site\pybind11\share\cmake\pybind11"
-cmake --build native/build --config Release
+cmake --build native/build --config Release --parallel 8
 ```
 
-产物在 `native/build/py/Release/jingshe_kernel*.pyd`，[engine/native.py](../../src/jingshe/engine/native.py) 会自动把它加入 `sys.path`；也可以设置 `PYTHONPATH` 指向该目录。`tests/test_kernel.py` 在模块未构建时自动跳过，只测 mock 内核契约；构建后会在 `.venv` 的 Python 上测试绑定。真机 NPU / CPU 生成没有纳入自动测试（慢且依赖设备），需要手工冒烟。
+- C++20。`JINGSHE_WITH_PYTHON=ON` 时 `pybind11_add_module` 产生 `jingshe_kernel*.pyd`（通常在 `native/build/py/Release/`，取决于生成器是否多配置）；否则静态库 `libjingshe_kernel.a` / `.lib`。
+- 没找到 OpenVINO 或没开 `JINGSHE_WITH_OPENVINO` 时仅编译 mock 后端并打印 `OpenVINO kernel: disabled (...)`；这允许没有 NPU 的纯 Python 开发环境构建扩展。
+- `engine/native.py` 会把仓库的 `native/build/py/Release` 加入导入路径；其它构建目录可通过 `PYTHONPATH` 或把 `.pyd` 放到可导入位置。
+- 原生验证分三层：编译绑定并跑 `tests/test_kernel.py` 的 mock 契约；在真实设备上由手工/受控脚本跑 `native` 后端；对 basalt 采样数值做独立前向/对照。本次采样链修正和 `cmake --build ... --config Release` 已验证可编译，但自动化套件不会加载真实 NPU IR，也没有把当前 C++ 采样链在真机逐 token 对照 basalt。做发布验证时应重新做真机冒烟并单独报告结果，不能从 pytest 通过外推。
+- `native/build/` 与本地验证产物在 `.gitignore` 中；临时脚本/日志不要提交。
 
-`native/build/` 已在 `.gitignore` 里。
-
-## doctor 排障
+## `doctor` 排障
 
 ```powershell
 .venv\Scripts\jingshe.exe -c jingshe_config.json doctor
 ```
 
-每个后端一行、每个模型一行：
+每个配置后端输出一行 `[ok] backend …` 或 `[fail] …`，再为每个模型尝试加载并输出 `[ok] model …` / `[fail] model …`；配置缺失/非法退出码 2，任何检查失败退出码 1。示例占位配置的真实模型需先放到 `model` 路径；没有 NPU/OpenVINO 时用 `backend: "mock"` 可验证 HTTP 链路。
 
-```
-[ok] backend mock: always available
-[ok] model tiny: loaded on NPU
-```
+| 输出 | 原因与处理 |
+| --- | --- |
+| `jingshe_kernel module not built` | 原生扩展未构建；按上方完整命令构建，确认 `.pyd` 架构/Python ABI 与当前解释器一致 |
+| `model 'x': load failed on NPU: …` / 缺 tokenizer IR | 模型目录缺 `openvino_model.xml` 或 tokenizer/detokenizer独立 IR；检查模型包，必要时先换 `CPU` |
+| `model 'x': compile failed on NPU: Upper bounds are not specified` | 动态形状/插件未进入 NPUW LLM 路径；确认设备名含 `NPU`、安装匹配插件，必要时换 `CPU` |
+| `openvino is not installed` / 缺 DLL | Python `openvino` 或原生 SDK/运行库未安装或不在路径；检查 `openvino` 的 `libs` 与 `openvino_tokenizers` |
+| `model 'x': ... exceeding max context` | 请求提示 token 数超过 `max-context`；增大上限或缩短/模板化输入 |
+| `doctor` 真的加载模型 | 会占用设备和内存，进程退出释放；只想查看服务状态而不加载权重时用 `GET /health` |
 
-常见失败与处理：
+## 运行时调试
 
-| 输出 | 原因 | 处理 |
-| --- | --- | --- |
-| `openvino is not installed: No module named 'openvino'` | 没装 extra | `uv pip install -e ".[openvino]"` |
-| `no OpenVINO device` | 装了库但没可用设备 | 检查 NPU/GPU 驱动，或把 `device` 改成 `CPU` 先验证链路 |
-| `model 'x': path not found: ...` | `model` 路径写错 | 核对路径；相对路径相对于**启动时的工作目录** |
-| `model 'x': compile failed on NPU: ...` | 设备与模型/精度不匹配 | 换 `device` 或降 `precision` |
-| `[fail] config not found: ...` | 配置文件不存在（退出码 2） | 复制 `jingshe_config.example.json` |
-
-注意 `doctor` 会真的加载模型（占设备和内存），跑完进程退出即释放。只想看状态不占资源就用 `GET /health`。
+- 用 `backend: "mock"` 启动 `jingshe -c <config> serve`，curl `/health`、`/v1/models`、`/slots`、`/status`、`/metrics`，快速隔离 HTTP/配置问题。
+- mock 的吞吐、tokenizer 和 logprob 是合成占位，不用来评价性能、模型输出质量或采样精度。
+- 看门控行为：`/slots` 提供 active/queued、每槽 task id、等待队列、`admitted/timed_out/rejected_full`；`/metrics` 提供延迟直方图与错误计数。取消/排队/暂停竞争较难在单测覆盖，改 `runtime.py` 后应添加并发回归并重复运行。
+- 原生线程异常经队列回到 Python；修改 C++ 返回结构时同步 `native/src/bindings.cpp`、`engine/native.py`、`engine/base.py` 和三处文档。
 
 ## 提交前
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
-cmake -S native -B native/build && cmake --build native/build
+cmake --build native/build --config Release --parallel 8
+git diff --check
+git status --short
 ```
 
-改了 `engine/base.py` 或 `native/include/jingshe/backend.h` 的契约时，两侧都要改，并同步 [docs/zh/backends.md](backends.md) / [docs/en/backends.md](../en/backends.md) 里的契约片段。
+若改了真实硬件路径，另外记录构建配置、设备、模型、提示、参数、输出与基线，避免把未重测的旧结果写成当前结论。改 `engine/base.py` 或 `native/include/jingshe/backend.h` 契约时两侧同步，并更新中英文架构/后端/接口/配置和 README。

@@ -1,19 +1,24 @@
 {
   "version": 1,
   "log-level": "info",
+  "default-priority": 0,
   "models": [
     {
       "model": "models/qwen3-4b-openvino",
       "alias": "qwen3",
-      "backend": "openvino",
+      "backend": "native",
       "device": "NPU",
       "precision": "int4",
-      "max-context": 8192
+      "max-context": 8192,
+      "max-num-seqs": 1,
+      "max-queue": 32,
+      "queue-timeout-ms": 30000
     }
   ],
   "server": {
     "host": "127.0.0.1",
     "port": 8080,
-    "api-keys": []
+    "api-keys": [],
+    "cors-origins": []
   }
 }

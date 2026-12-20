@@ -1,80 +1,92 @@
 # 后端
 
-后端是"运行时适配层"：把 [engine/base.py](../../src/jingshe/engine/base.py) 的契约落到具体设备栈上。加一个 NPU 厂商 = 新增一个 `Backend` 实现，路由和配置结构都不用动。
+后端把 [engine/base.py](../../src/jingshe/engine/base.py) 中的契约绑定到具体运行时。新增 NPU 厂商通常新增一个 `Backend` 实现和注册项，HTTP 路由与配置结构不变。
 
 ## 契约
-
-Python 侧（`engine/base.py`）：
 
 ```python
 class Backend:
     name: str
-    def available(self) -> tuple[bool, str]: ...   # (是否可用, 原因)；不加载权重
+    def available(self) -> tuple[bool, str]: ...   # (是否可用, 原因)，不加载权重
     def load(self, config: ModelConfig) -> LoadedModel: ...
 
 class LoadedModel:
+    tokenizer_capable = False
     def generate(self, prompt: str, params: GenerationParams) -> str: ...
     def stream(self, prompt: str, params: GenerationParams) -> Iterator[str]: ...
-    def chat(self, messages: list[ChatMessage], params: GenerationParams) -> str: ...  # 有默认实现
-    def close(self) -> None: ...                                                        # 默认空实现
+    def stream_detailed(self, prompt: str, params: GenerationParams) -> GenerationStream: ...
+    def tokenize(self, text: str) -> list[int]: ...
+    def detokenize(self, ids: list[int]) -> str: ...
+    def chat(self, messages, params) -> str: ...   # 默认实现
+    def close(self) -> None: ...                    # 默认空实现
 ```
 
-C++ 侧 [native/include/jingshe/backend.h](../../native/include/jingshe/backend.h) 是同一份契约的镜像：`ModelSpec` / `GenerationParams` / `Model::generate(prompt, params, on_token)` / `Backend::available/load`。`Model::generate` 返回 `false` 表示回调要求中止。**改一侧要同步另一侧。**
+`GenerationStream` 迭代 `TokenEvent(text, id, logprob, top_logprobs)`；迭代完成后 `stream.result` 是 `GenerationResult`。文本 `stream()` 与详细流共用同一条原生路径，前者丢弃空文本并只产出片段。只有 `tokenizer_capable=True` 的后端暴露真实 tokenizer。
+
+C++ 侧 [backend.h](../../native/include/jingshe/backend.h) 是对应契约：`ModelSpec`、`GenerationParams`、`TokenEvent`、`GenerationResult`、`Model::generate` / `generate_detailed` / `tokenize` / `detokenize` / `close`、`Backend::available` / `load`。`generate_detailed` 的回调返回 `false` 表示取消；返回的 `GenerationResult` 记录 `ok`、`cancelled`、`finish_reason`、错误、token 数、prefill/decode/TTFT 毫秒。基类默认详细实现适配只有旧文本 `generate()` 的后端；原生 OpenVINO 覆写它。
 
 约定：
 
-- `available()` 必须便宜——`/health` 和 `doctor` 会调它，不能在这里加载权重。
-- `load()` 的失败一律抛 `ModelLoadError`，消息里带上模型名和设备名，方便直接显示给用户。
-- `stream()` 可以基于 `generate()` 实现（切片 yield），但真流式后端应自己分片。
-- 已加载模型会被并发调用，`LoadedModel` 实现需自行保证线程安全。
+- `available()` 必须轻量，不加载模型；`/health` 与 `doctor` 会调用。
+- `load()` 失败抛 `ModelLoadError`（C++ 返回空指针和错误文本），包含模型名和设备名。
+- 一个已加载模型被多请求共享；实现须保证线程安全并隔离请求级状态（如 KV）。
+- `close()` 应释放设备资源；已关闭模型不再被使用。Python `openvino` 的 `close` 只丢掉引用，native 的 `close` 目前设置标志，真正设备资源的确定性回收仍受运行时与对象生命周期约束。
 
-## OpenVINO 后端
+## `native` 后端（默认）
 
-[engine/openvino.py](../../src/jingshe/engine/openvino.py)
+[engine/native.py](../../src/jingshe/engine/native.py) 加载 pybind11 扩展模块 `jingshe_kernel`。它先从普通导入路径尝试，再把仓库的 `native/build/py/Release` 加入 `sys.path`；导入前设置 OpenVINO DLL 搜索目录，并尽量按 `OPENVINO_TOKENIZERS_PATH_GENAI` 约定登记 `openvino_tokenizers` 扩展库。
 
-- `available()`：导入 `openvino` → 建 `ov.Core()` → 列 `available_devices`。没装库返回 `(False, "openvino is not installed: ...")`，装了但没设备返回 `(False, "no OpenVINO device")`。
-- `load()`：先查 `model` 路径存在（不存在抛 `path not found`），再 `core.compile_model(path, device, {"PRECISION": ...})`。`precision` 映射到 OpenVINO 的 `FP16` / `FP32` / `INT8` / `INT4`。底层异常统一包成 `ModelLoadError`，消息形如 `model 'x': compile failed on NPU: <原因>`。
-- `generate()` / `stream()`：**未实现**，抛 `ModelLoadError` 并提示改用 `backend=mock`。自回归生成（KV cache、采样、stop 序列）目前只在原生内核的 `native` 后端里实现（见下）。
+`NativeBackend.load` 调用 C++ `make_openvino_backend().load(path, alias, device)`，读取相邻 `config.json` / `generation_config.json` / `tokenizer_config.json` 得到 `chat_template`、EOS token id、`max_position_embeddings` 和 `model_type`。配置中的 `max-context` 始终覆盖元数据上限。
 
-依赖：`uv pip install -e ".[openvino]"`（装 `openvino>=2024.4`）。Intel NPU 还需要对应的 NPU 插件与驱动，`doctor` 会把"库缺失"和"设备缺失"分开报。
+`NativeModel.stream_detailed()` 启动后台线程调用 C++ `generate_detailed`。回调在每次 token 时重新取得 GIL、组装事件并放进线程队列；Python 生成器从队列取出。取消调用 `stream.cancel()` 设置标志，C++ 回调观察到后返回 false 并停止。迭代结束读取详情字典填充 `GenerationResult`；`ok=false` 且错误包含 `exceeding max context` 转 `ContextLengthError`，其余原生失败转 `ModelInferenceError`。`tokenize` / `detokenize` 转发到 C++ 的 CPU 编译 IR。
 
-## mock 后端
+### 模型包要求
 
-[engine/mock.py](../../src/jingshe/engine/mock.py)。确定性输出，不需要任何设备，用于无 NPU 环境跑通服务、写测试、验证配置。
+`model` 指向目录（目录本身或 XML 的父目录）并至少含：
 
-- `chat()` 取最后一条消息内容，输出 `[mock:<别名>] echo: <内容>`。
-- `generate()` 按 `max_tokens` 截断字符数（近似，不是 token）。
-- `stream()` 每 8 字符一片，用来验证 SSE 分片行为。
+- `openvino_model.xml` + `openvino_model.bin`：stateful KV 自回归 LLM IR，输入顺序 `input_ids` / `attention_mask` / `position_ids`（i64），可选第四个 `beam_idx`（i32）；输出第 1 个 tensor 为每个 token 的词表 logits（float）。
+- `openvino_tokenizer.xml` + `.bin` 与 `openvino_detokenizer.xml` + `.bin`：两者均在 CPU 上编译。tokenizer 接收字符串 tensor 输出 i64 token ids；detokenizer 接收单个序列 i64 ids 输出字符串。缺少任一会加载失败。
+- 推荐附带源模型 `config.json`、`generation_config.json` 与带 `chat_template` 的 `tokenizer_config.json`。否则使用默认上限 4096、默认 EOS `{151645, 151643}`、无模板（ChatML 回退）且模型不支持 thinking 开关。
 
-`max-context` 在 mock 里只记录不使用。
+### 原生生成语义
 
-## 模型包要求
+- 每个请求新建 `InferRequest` 与该请求专属 KV。第一步送入整个已 tokenize 的提示，其后每步送一个新 token 和对应绝对位置；在 NPU 上 `attention_mask` 长度为已有 KV 加当前 token（全 1），在其它设备只给当前步 `seq_len` 个 1。
+- `max_context` 由显式配置与内核约束共同决定允许的输出量：提示 token 数 ≥ `max_context` 直接报上下文超限；`max_tokens` 还受剩余上下文限制。达到 token 上限/剩余上下文时为 `finish_reason="length"`，遇到请求配置的 `eos_token_ids` 为 `stop`，取消为 `cancelled`，异常为 `error`。
+- 生成为同步逐步 `infer()`（每请求一个共享 `compiled_` 创建的请求；模型内部有互斥保护）；没有 continuous batching、投机解码或跨请求 GPU/NPU 批处理。本机 NPU 曾观察到约数秒/token 的同步延迟，不能按 GPU 吞吐估算。
+- 每步对完整已生成 id 序列 detokenize，仅发出相对上次稳定输出的新增后缀；尾部可能不完整的 UTF-8（U+FFFD）会暂缓直到后续 token 补齐。EOS token 本身不进入正文。
+- prefill 时间计第一步推理，decode 时间从首步后到结束，TTFT 从进入生成到首个事件完成；报告 token 数是内核真实计数。
+- NPU 路径不直接编译动态 `(?,?)` IR：当设备字符串含 `NPU` 时设置 `NPU_USE_NPUW=YES`、`NPUW_LLM=YES`、从 rank-4 `ReadValue` 状态推导 batch/seq 轴（本机 `[?,8,0,128]` → batch 0、seq 2），设 `NPUW_LLM_MAX_PROMPT_LEN=1024`、`NPUW_LLM_MIN_RESPONSE_LEN=128`，再 `compile_model`。其它设备不附加这些属性，仍采用原始动态输入。
 
-`native` 后端要求模型是一个 OpenVINO 导出目录，至少包含：
+### 采样与 logprobs
 
-- `openvino_model.xml` + `openvino_model.bin`：stateful KV cache 的自回归 LLM IR，接口为 `input_ids` / `attention_mask` / `position_ids`（i64），可带第 4 个 `beam_idx`（i32）。
-- `openvino_tokenizer.xml` + `.bin` 与 `openvino_detokenizer.xml` + `.bin`：tokenizer / detokenizer IR，在 CPU 上编译。tokenizer IR 用到 `openvino_tokenizers` 的扩展算子，`native.py` 会按 `OPENVINO_TOKENIZERS_PATH_GENAI` 约定登记扩展库。
+采样循环 `sample_token` 在 host 侧读取输出的 raw float logits，对应 `jesdga95/basalt` 的 CUDA host sampler 语义：
 
-Python `openvino` 后端接受 `core.compile_model` 能直接吃下的东西：OpenVINO IR 目录或 `.onnx`，但不支持生成。
+1. `logit_bias` 加到 raw logits；若 `penalty_last_n` 窗口内有历史（提示+已生成），按出现次数应用 repetition/presence/frequency 惩罚。
+2. `temperature <= 0` 为贪心（bias 与惩罚仍生效，有限值同分取小 id）。
+3. 其它情况按 logit 降序、id 升序排序并截 top-k（`top_k<=0` 或 ≥词表为关闭；`top_k` 可大于 64，API 高级采样规则另行限制）。
+4. 依次执行 top-a、TFS、locally typical；随后 top-p、min-p。
+5. 温度阶段：当 `dynatemp_min != dynatemp_max` 时，依幸存集合归一化熵和 `dynatemp_exponent` 插值出动态温度，否则用固定温度；除以温度；`smoothing_factor>0` 时按 `smoothing_curve` 二次/三次重排相对最大值的 logits。
+6. XTC 使用 Philox 独立 purpose 3 决定是否触发，读取**温控与平滑之后**的概率，按 `xtc_probability` 丢弃概率 ≥ `xtc_threshold` 的前缀，但至少保留一个候选。
+7. 对最终候选 softmax 并按 Philox purpose 0 的均匀随机数分类抽样。两者共享 seed 但 counter/purpose 分离。
 
-对 decoder-only LLM，尚未实现：
+Philox4x32-10 在 host 复刻：seed 为 `0..2^64-1`，`seed=-1`（请求省略）使用随机熵；每条 token 的 counter 为已生成序号。相同 seed 下贪心与采样仍使用同一条处理链的确定性输入。
 
-1. chat template —— 目前 `chat()` 只是把消息按 `role: content` 拼接；`usage` 仍用空白分词近似，不是真实 token 计数。
-2. 权重打包约定 —— 参考 basalt 的 `.basalt` pack 思路：把 IR、tokenizer、配置打成一个目录，避免用户手工拼路径。
+`logprobs` 是独立的 raw-head 诊断输出：对**未经 bias、惩罚、过滤、缩放或温度**的原始 logits 做自然对数 softmax（仅有限 logits）。`top_logprobs` 取 raw logits 降序、同分小 id 的候选及其 raw 对数概率。它们不改变采样选择，原始 logits 是 NaN/Inf 时 Infinity 会由 JSON 层处理；PyTorch/NumPy 的 log_softmax 数值细节未在真实模型逐值对拍。
 
-## 新增一个后端
+## `openvino` 后端（Python 探测）
 
-1. 在 `src/jingshe/engine/` 新建 `<vendor>.py`，实现 `Backend` 与 `LoadedModel`。
-2. 在 [engine/registry.py](../../src/jingshe/engine/registry.py) 的 `_BACKENDS` 字典里注册名字。
-3. 在 [config.py](../../src/jingshe/config.py) 的 `ModelConfig.backend` 枚举里加上这个名字（否则配置校验会拒绝）。
-4. 需要原生加速时，在 `native/src/` 加对应实现并在 `native/CMakeLists.txt` 里用 option 开关，参考 `JINGSHE_WITH_OPENVINO` 的写法。
-5. 在 `tests/` 加用例：至少覆盖 `available()` 的两种返回、`load()` 失败路径、以及 API 层的 404/503 映射。
+[engine/openvino.py](../../src/jingshe/engine/openvino.py)：`available()` 导入 `openvino`、创建 `ov.Core()`、列设备；未安装、无设备分别返回原因。`load()` 检查模型路径后调用 `core.compile_model(path, device, {"PRECISION": _PRECISION[precision]})`（FP16/FP32/INT8/INT4），错误包为 `ModelLoadError`。它只完成探测与编译，`generate()` 当前抛错误提示使用 `native`；没有 tokenizer。依赖 `uv pip install -e ".[openvino]"`（`openvino>=2024.4`），NPU 还需运行库插件/驱动。
 
-## 原生内核现状
+## `mock` 后端
 
-- `src/mock_backend.cpp`：mock 内核后端，CMake 默认构建。
-- `src/openvino_backend.cpp`：OpenVINO 生成内核，只在 `-DJINGSHE_WITH_OPENVINO=ON` 且 `find_package(OpenVINO)` 成功时参与构建；否则 CMake 打印一行提示并跳过。
-- `src/bindings.cpp`：pybind11 绑定；`-DJINGSHE_WITH_PYTHON=ON` 时产出扩展模块 `jingshe_kernel`（`native/build/py/Release/`），[engine/native.py](../../src/jingshe/engine/native.py) 的 `NativeBackend` 加载它。生成在释放 GIL 的 C++ 循环中执行，token 通过回调交回 Python 的队列，再由 `stream()` 产出。
-- 生成循环：每个请求新建 `InferRequest` 持有独立 KV cache；首步喂入完整 prompt，之后每步喂入一个新 token 和它的绝对位置；温度 / top-p 采样与 stop 序列在 C++ 里处理。
-- **NPU 路径**：不能直接编译动态 shape 的 `(?,?)` IR（`Upper bounds are not specified`）。内核检测到设备名含 `NPU` 时，按 `openvino.genai` 的做法设置 `NPU_USE_NPUW=YES`、`NPUW_LLM=YES`、`NPUW_LLM_BATCH_DIM`、`NPUW_LLM_SEQ_LEN_DIM`、`NPUW_LLM_MAX_PROMPT_LEN=1024`、`NPUW_LLM_MIN_RESPONSE_LEN=128`，其中 batch / seq 轴从 `ReadValue` 的 rank-4 初始状态形状推得（本机模型为 `[?,8,0,128]` → batch=0、seq=2）。NPUW 的 generate 阶段要求 `attention_mask` 覆盖全部已存 KV 加当前 token，所以 NPU 每步传累计长度的全 1 mask；CPU 仍只传当前步的 `seq_len` 个元素。
-- 已知限制：每产出 1 个 token 是一次同步 `infer()`，本机 NPU 上约 6 秒 / token；采样按 token 解码后逐段做 stop 匹配；`finish_reason` 恒为 `"stop"`。
+[engine/mock.py](../../src/jingshe/engine/mock.py)：`available()` 恒成功；无需设备，不读权重。`max-context` 记录在模型上但 mock 不因它拒绝。`MockModel` 支持按字符 tokenize/detokenize（Unicode codepoint），`_complete` 取提示尾部生成 `[mock:<别名>] echo: …`（最多 200 字符）。详细流每 5 个字符一个事件，截断到 `max_tokens` 字符时 `finish_reason="length"`，否则 `stop`；可被取消；请求 logprobs 时给固定 mock 值。它用于服务、队列、API 和 UI 联调，不代表真实语言模型质量或性能。
+
+## 新增后端
+
+1. 在 `src/jingshe/engine/<vendor>.py` 实现 `Backend`/`LoadedModel`（含详细流、tokenizer 能力）。
+2. 注册进 [engine/registry.py](../../src/jingshe/engine/registry.py) 的 `_BACKENDS`。
+3. 把名称加入 [config.py](../../src/jingshe/config.py) 的 `ModelConfig.backend` 枚举与文档。
+4. 若要 C++ 实现，在 `native/src/` 添加实现、在 `native/include/jingshe/backend.h` 声明工厂、在 [native/CMakeLists.txt](../../native/CMakeLists.txt) 用 option 开关并接入 `bindings.cpp`。
+5. 增加单元/集成测试：可用性、加载失败、契约流、取消、上下文映射与 HTTP 状态；真机能力另做受控冒烟，不冒充自动测试。
+
+原生构建命令、典型故障和发布前检查见 [development.md](development.md)。

@@ -1,6 +1,6 @@
 # jingshe
 
-NPU 推理服务：对外是 OpenAI 兼容的 HTTP API，对内是可插拔的 NPU 运行时（当前提供 OpenVINO 后端与 mock 后端）。服务层用 Python（FastAPI），内核层用 C++（`native/`），两层共用同一份后端契约，方便把推理逐步下沉到原生内核。
+NPU 推理服务：对外提供 OpenAI Chat Completions / Completions 与 Anthropic Messages 兼容的 HTTP API，对内是可插拔的 NPU 运行时（`native` OpenVINO 后端、Python `openvino` 探测后端与 `mock`）。服务层用 Python（FastAPI），内核层用 C++（`native/`）；自回归、采样、tokenizer 与 logprobs 都在原生内核中执行。
 
 [English](#english) · [中文文档](docs/zh/)
 
@@ -24,14 +24,18 @@ src/jingshe/
   cli.py                 # jingshe doctor | serve | version
   config.py              # JSON 配置加载与校验
   engine/
-    base.py              # Backend / LoadedModel 契约、GenerationParams、异常
-    registry.py          # Engine：别名解析、懒加载、健康状态
+    base.py              # Backend / LoadedModel / GenerationStream 契约、采样参数、异常
+    registry.py          # Engine：别名解析、懒加载、pause/sleep/unload 生命周期
+    runtime.py           # ModelGate 优先级准入队列与 Metrics 计数/直方图
+    template.py          # 模型 chat_template（Jinja2）渲染与 token 计数
+    parsers.py           # 流式 stop 匹配、thinking 拆分、tool_call 解析
+    openvino.py          # Python OpenVINO 后端（仅设备探测与编译）
     native.py            # 原生 C++ 内核后端（jingshe_kernel，OpenVINO 生成）
-    openvino.py          # Python OpenVINO 后端（设备探测 + 模型编译，生成未实现）
     mock.py              # mock 后端（确定性输出，无需 NPU）
   server/
-    app.py               # FastAPI 应用与路由
-    schemas.py           # OpenAI 兼容请求体
+    app.py               # HTTP 路由、SSE、控制接口与错误响应
+    generation.py        # 请求校验/模板渲染、输出装配、取消与指标记录
+    schemas.py           # OpenAI / Anthropic 请求体
 native/
   CMakeLists.txt
   include/jingshe/backend.h   # 内核侧契约，与 Python 层一一对应
@@ -56,15 +60,15 @@ Copy-Item jingshe_config.example.json jingshe_config.json
 
 ## 当前状态
 
-已完成：配置校验、后端抽象、模型懒加载注册、OpenAI 兼容接口（含 SSE 流式）、`doctor` 自检、mock 后端全链路、C++ 内核（mock 后端）及其 pybind11 绑定、`native` 后端的 OpenVINO 自回归生成（CPU 与 Intel NPU，NPU 走 NPUW LLM 编译路径）。
+已完成：配置校验、后端抽象与懒加载、`doctor` 自检；OpenAI Chat Completions / Completions、Anthropic Messages 及 SSE 流式；模型自己的 Jinja2 `chat_template`、thinking 输出、`<tool_call>` 工具调用解析、客户端取消；真实 tokenizer 计数（`native` 与 `mock`；不提供 tokenizer 的模型回退为字符数）；stop 序列、logprobs 与 `logit_bias`；基座为 `jesdga95/basalt` 的采样链（惩罚、top-k、top-a、TFS、typical、top-p、min-p、dynamic temperature、smoothing、XTC、Philox）；每模型 `max-num-seqs` 准入队列与超时、pause/resume、sleep/wake、load/unload；请求/排队/模型状态指标与 `/metrics` Prometheus 文本。
 
-未完成：Python `openvino` 后端的自回归生成（只做设备探测与编译）、chat template（目前按 `role: content` 拼接）、真实 token 计数（`usage` 仍是近似值）、并发调度与指标。
+已知限制：Python `openvino` 后端仍只做设备探测与编译，不生成 token；OpenAI 仅支持 `n=1`、自动或关闭工具选择；Anthropic 的 `budget_tokens` 不映射为独立长度上限；未做真实 NPU 上的多样本数值对照；取消被观测到后原生推理循环会尽快停止。
 
 ---
 
 ## English
 
-jingshe is an NPU inference service: an OpenAI-compatible HTTP API in front, a pluggable NPU runtime behind (OpenVINO today, plus a mock backend). The service layer is Python (FastAPI); the kernel layer is C++ (`native/`). Both share one backend contract so inference can move natively over time.
+jingshe is an NPU inference service: OpenAI Chat Completions / Completions and Anthropic Messages compatible HTTP APIs in front, a pluggable NPU runtime behind (`native` OpenVINO backend, Python `openvino` probe backend and `mock`). The service layer is Python (FastAPI); the kernel layer is C++ (`native/`), where generation, sampling, tokenization and logprobs execute.
 
 Reference project: [jesdga95/basalt](https://github.com/jesdga95/basalt) (C++ engine + Python serve layer, OpenAI-compatible API, JSON config, `doctor` self-check). This project keeps that structure and swaps the NVIDIA GPU for Intel NPU/OpenVINO.
 
@@ -92,6 +96,6 @@ Without an NPU or OpenVINO installed, set `backend` to `mock` in a model entry a
 
 ### Status
 
-Done: config validation, backend abstraction, lazy model registry, OpenAI-compatible endpoints (including SSE streaming), `doctor` self-check, full mock backend path, the C++ kernel (mock backend) with its pybind11 binding, and autoregressive OpenVINO generation in the `native` backend (CPU and Intel NPU, with NPU compiled through the NPUW LLM path).
+Done: config validation, backend abstraction and lazy loading, `doctor`; OpenAI Chat Completions / Completions, Anthropic Messages and SSE streaming; the model's own Jinja2 `chat_template`, thinking output, `<tool_call>` parsing and client cancellation; tokenizer-based token counts (`native` and `mock`, with a character-count fallback for models without a tokenizer); stop sequences, logprobs and `logit_bias`; a sampling chain ported from `jesdga95/basalt` (penalties, top-k, top-a, TFS, typical, top-p, min-p, dynamic temperature, smoothing, XTC, Philox); per-model `max-num-seqs` admission queues with timeouts, pause/resume, sleep/wake and load/unload; request/queue/model metrics and `/metrics` in Prometheus text format.
 
-Not done: autoregressive generation in the Python `openvino` backend (it only probes devices and compiles), a chat template (messages are currently joined as `role: content`), real token counts (`usage` is still approximate), scheduling and metrics.
+Known limits: the Python `openvino` backend only probes devices and compiles, it does not generate; OpenAI supports `n=1` and automatic or disabled tool choice only; Anthropic `budget_tokens` is not mapped to a separate length limit; sampling variants have not been numerically compared against basalt on real NPU hardware; cancellation is cooperative and stops the native loop as soon as it is observed.
