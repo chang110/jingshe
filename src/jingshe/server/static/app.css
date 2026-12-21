@@ -33,6 +33,7 @@ a { color: var(--accent); }
   display: flex;
   align-items: center;
   gap: 16px;
+  flex-wrap: wrap;
   padding: 9px 18px;
   background: #0b0c0e;
   border-bottom: 1px solid var(--line);
@@ -41,7 +42,7 @@ a { color: var(--accent); }
   z-index: 20;
 }
 
-.brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: .3px; }
+.brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 700; letter-spacing: .3px; white-space: nowrap; }
 .logo {
   display: inline-grid; place-items: center;
   width: 24px; height: 24px; border-radius: 6px;
@@ -55,10 +56,11 @@ a { color: var(--accent); }
   padding: 4px 8px; font: 13px var(--mono); max-width: 320px;
 }
 
-.nav { display: flex; gap: 2px; margin-left: auto; }
+.nav { display: flex; gap: 2px; margin-left: auto; flex-wrap: wrap; }
 .nav-item {
   background: transparent; border: none; color: var(--muted);
   padding: 6px 12px; cursor: pointer; font-size: 13px; border-radius: 6px;
+  white-space: nowrap;
 }
 .nav-item:hover { color: var(--text); background: var(--panel-2); }
 .nav-item.active { color: var(--text); font-weight: 600; }
