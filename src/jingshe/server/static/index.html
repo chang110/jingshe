@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>jingshe 控制台</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">静</span>jingshe <em>控制台</em></div>
+  <div class="conn">
+    <label class="field inline">API Key
+      <input id="api-key" type="password" placeholder="留空表示不鉴权" autocomplete="off">
+    </label>
+    <span id="conn-state" class="pill muted">未连接</span>
+    <span id="uptime" class="pill muted"></span>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-view="overview">概览</button>
+  <button class="tab" data-view="chat">对话</button>
+  <button class="tab" data-view="models">模型</button>
+  <button class="tab" data-view="tools">工具</button>
+  <button class="tab" data-view="params">参数</button>
+</nav>
+
+<main>
+  <!-- 概览 -->
+  <section class="view active" id="view-overview">
+    <div class="row">
+      <div class="card grow">
+        <div class="card-head"><h2>服务状态</h2><button class="btn sm" id="ov-refresh">刷新</button></div>
+        <div id="ov-health" class="kv-grid"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>运行指标</h2></div>
+        <div id="ov-counters" class="kv-grid"></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>延迟与吞吐</h2><span class="hint">来自 /metrics 直方图均值</span></div>
+      <div id="ov-histograms" class="table-wrap"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>槽位与队列</h2><span class="hint">来自 /slots</span></div>
+      <div id="ov-slots" class="table-wrap"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>全部计数器</h2><label class="field inline sm"><input type="checkbox" id="ov-all"> 显示零值</label></div>
+      <div id="ov-all-counters" class="table-wrap"></div>
+    </div>
+  </section>
+
+  <!-- 对话 -->
+  <section class="view" id="view-chat">
+    <div class="chat-layout">
+      <div class="chat-main">
+        <div class="card">
+          <div class="card-head">
+            <h2>对话</h2>
+            <div class="row end">
+              <label class="field inline sm">模型
+                <select id="chat-model"></select>
+              </label>
+              <label class="field inline sm">端点
+                <select id="chat-endpoint"></select>
+              </label>
+              <label class="field inline sm"><input type="checkbox" id="chat-raw-mode"> 原始 JSON</label>
+            </div>
+          </div>
+          <div id="chat-conversation" class="conversation"></div>
+          <div id="chat-raw" class="hidden">
+            <textarea id="chat-raw-body" class="code" spellcheck="false"></textarea>
+          </div>
+          <div class="composer">
+            <div class="row wrap">
+              <label class="field inline sm grow">系统提示
+                <input id="chat-system" type="text" placeholder="可选，作为第一条 system 消息">
+              </label>
+              <label class="field inline sm">角色
+                <select id="chat-role">
+                  <option value="user">user</option>
+                  <option value="assistant">assistant</option>
+                </select>
+              </label>
+              <label class="field inline sm"><input type="checkbox" id="chat-stream" checked> 流式</label>
+            </div>
+            <textarea id="chat-input" class="code" rows="3" placeholder="输入内容，Ctrl+Enter 发送"></textarea>
+            <div class="row end wrap">
+              <span id="chat-status" class="hint"></span>
+              <button class="btn sm" id="chat-stop" disabled>停止</button>
+              <button class="btn sm" id="chat-clear">清空</button>
+              <button class="btn primary sm" id="chat-send">发送</button>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>响应</h2><span class="hint" id="chat-timings"></span></div>
+          <pre id="chat-response" class="code pre scroll"></pre>
+        </div>
+      </div>
+      <aside class="chat-side">
+        <div class="card">
+          <div class="card-head">
+            <h2>参数</h2>
+            <div class="row end">
+              <label class="field inline sm"><input type="checkbox" id="chat-advanced"> 高级</label>
+              <label class="field inline sm"><input type="checkbox" id="chat-diff" checked> 仅改动项</label>
+            </div>
+          </div>
+          <div id="chat-params" class="params"></div>
+          <div class="params-foot">
+            <button class="btn sm" id="chat-params-reset">全部重置</button>
+            <span class="hint" id="chat-params-count"></span>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- 模型 -->
+  <section class="view" id="view-models">
+    <div class="card">
+      <div class="card-head"><h2>已配置模型</h2><span class="hint">配置来自 jingshe_config.json，参数说明见「参数」页</span></div>
+      <div id="md-list"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>调度状态</h2><label class="field inline sm"><input type="checkbox" id="md-auto" checked> 自动刷新</label></div>
+      <div id="md-slots" class="table-wrap"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>服务端配置</h2></div>
+      <div id="md-server" class="kv-grid"></div>
+    </div>
+  </section>
+
+  <!-- 工具 -->
+  <section class="view" id="view-tools">
+    <div class="row">
+      <div class="card grow">
+        <div class="card-head"><h2>分词 / 反分词</h2></div>
+        <div class="row wrap">
+          <label class="field inline sm grow">模型 <select id="tl-model"></select></label>
+        </div>
+        <label class="field inline grow">文本<textarea id="tl-text" class="code" rows="4" spellcheck="false"></textarea></label>
+        <div class="row end"><button class="btn sm primary" id="tl-tokenize">分词</button></div>
+        <pre id="tl-tokens" class="code pre scroll"></pre>
+        <label class="field inline grow">token id（逗号分隔）<input id="tl-ids" type="text" class="code" placeholder="1, 2, 3"></label>
+        <div class="row end"><button class="btn sm" id="tl-detokenize">反分词</button></div>
+        <pre id="tl-dtext" class="code pre scroll"></pre>
+      </div>
+      <div class="card grow">
+        <div class="card-head"><h2>token 计数（Anthropic）</h2></div>
+        <label class="field inline grow">messages JSON<textarea id="ct-messages" class="code" rows="6" spellcheck="false">[{"role":"user","content":"你好"}]</textarea></label>
+        <label class="field inline grow">system（可选）<input id="ct-system" type="text" class="code"></label>
+        <div class="row end"><button class="btn sm primary" id="ct-send">计数</button></div>
+        <pre id="ct-result" class="code pre scroll"></pre>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>原始请求</h2>
+        <div class="row end">
+          <label class="field inline sm">端点 <select id="raw-endpoint"></select></label>
+          <button class="btn sm" id="raw-fill">填入当前对话</button>
+        </div>
+      </div>
+      <textarea id="raw-body" class="code" rows="8" spellcheck="false"></textarea>
+      <div class="row end">
+        <span id="raw-status" class="hint"></span>
+        <button class="btn sm primary" id="raw-send">发送</button>
+      </div>
+      <pre id="raw-response" class="code pre scroll"></pre>
+    </div>
+  </section>
+
+  <!-- 参数 -->
+  <section class="view" id="view-params">
+    <div class="card">
+      <div class="card-head">
+        <h2>参数目录</h2>
+        <div class="row end">
+          <label class="field inline sm"><input id="pm-search" type="search" placeholder="搜索参数名 / 说明"></label>
+          <label class="field inline sm">来源 <select id="pm-source"></select></label>
+        </div>
+      </div>
+      <div id="pm-body" class="params-doc"></div>
+    </div>
+  </section>
+</main>
+
+<div id="toasts"></div>
+<script src="params.js"></script>
+<script src="chat.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

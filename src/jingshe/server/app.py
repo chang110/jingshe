@@ -22,6 +22,7 @@ from ..engine import (
     ModelPausedError,
     RequestCancelled,
 )
+from . import webui
 from .generation import (
     Collected,
     Delta,
@@ -501,6 +502,17 @@ def create_app(config: ServiceConfig, engine: Engine | None = None) -> FastAPI:
         unloaded = engine.unload(body.model)
         return {"status": "unloaded", "model": body.model, "models": unloaded}
 
+    @app.get("/params", dependencies=[Depends(authorize)])
+    def params() -> dict:
+        """Parameter catalog the console renders its forms from."""
+        return webui.catalog()
+
+    @app.get("/config", dependencies=[Depends(authorize)])
+    def console_config() -> dict:
+        """Running configuration with API keys redacted."""
+        return webui.public_config(app.state.config)
+
+    webui.mount(app)
     return app
 
 

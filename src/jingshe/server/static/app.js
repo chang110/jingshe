@@ -1,0 +1,520 @@
+/* 控制台主程序：连接管理、导航、概览、模型、工具与参数页。 */
+(function (global) {
+  "use strict";
+
+  const el = (id) => document.getElementById(id);
+  const state = {
+    catalog: null,
+    config: null,
+    models: [],
+    currentModel: "",
+    health: null,
+    metrics: null,
+    slots: null,
+    timer: null,
+    view: "overview",
+  };
+
+  /* ---------- HTTP ---------- */
+  function headers(stream) {
+    const out = { "content-type": "application/json" };
+    const key = el("api-key").value.trim();
+    if (key) out.authorization = "Bearer " + key;
+    if (stream) out.accept = "text/event-stream";
+    return out;
+  }
+
+  async function request(path, options) {
+    const opts = options || {};
+    const response = await fetch(path, {
+      method: opts.method || "GET",
+      headers: headers(opts.stream),
+      body: opts.body,
+      signal: opts.signal,
+    });
+    return response;
+  }
+
+  async function api(path, options) {
+    const response = await request(path, options);
+    const text = await response.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch (err) {
+      parsed = null;
+    }
+    if (!response.ok) {
+      const message = (parsed && ((parsed.error && parsed.error.message) || parsed.detail)) || text || `HTTP ${response.status}`;
+      throw new Error(message);
+    }
+    return parsed;
+  }
+
+  function toast(message, kind) {
+    const node = document.createElement("div");
+    node.className = "toast " + (kind || "");
+    node.textContent = message;
+    el("toasts").appendChild(node);
+    setTimeout(() => node.remove(), kind === "err" ? 9000 : 4500);
+  }
+
+  global.JSAPI = { api, request, toast, state };
+
+  /* ---------- 小工具 ---------- */
+  function pill(text, kind) {
+    const span = document.createElement("span");
+    span.className = "pill " + (kind || "muted");
+    span.textContent = text;
+    return span;
+  }
+
+  function kv(label, value) {
+    const node = document.createElement("div");
+    node.className = "kv";
+    const k = document.createElement("span");
+    k.className = "k";
+    k.textContent = label;
+    const v = document.createElement("span");
+    v.className = "v";
+    if (value === null || value === undefined) v.textContent = "—";
+    else if (typeof value === "object") v.textContent = JSON.stringify(value);
+    else v.textContent = String(value);
+    node.append(k, v);
+    return node;
+  }
+
+  function table(headers_, rows) {
+    const wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    const tableEl = document.createElement("table");
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    for (const text of headers_) {
+      const th = document.createElement("th");
+      th.textContent = text;
+      htr.appendChild(th);
+    }
+    thead.appendChild(htr);
+    const tbody = document.createElement("tbody");
+    if (!rows.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.className = "empty";
+      td.colSpan = headers_.length;
+      td.textContent = "暂无数据";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    for (const cells of rows) {
+      const tr = document.createElement("tr");
+      cells.forEach((cell, index) => {
+        const td = document.createElement("td");
+        if (typeof cell === "object" && cell.nodeType) td.appendChild(cell);
+        else td.textContent = cell === null || cell === undefined ? "—" : String(cell);
+        if (index > 0 && /^-?[\d.]+/.test(String(cell))) td.className = "num";
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    }
+    tableEl.append(thead, tbody);
+    wrap.appendChild(tableEl);
+    return wrap;
+  }
+
+  function percentile(buckets, fraction) {
+    const entries = Object.entries(buckets || {})
+      .map(([bound, count]) => [bound === "+Inf" ? Infinity : Number(bound), count])
+      .sort((a, b) => a[0] - b[0]);
+    const total = entries.length ? entries[entries.length - 1][1] : 0;
+    if (!total) return null;
+    const target = total * fraction;
+    let previousBound = 0;
+    let previousCount = 0;
+    for (const [bound, count] of entries) {
+      if (count >= target) {
+        if (bound === Infinity) return null;
+        const span = count - previousCount;
+        if (span <= 0) return bound;
+        return previousBound + ((target - previousCount) / span) * (bound - previousBound);
+      }
+      previousBound = bound === Infinity ? previousBound : bound;
+      previousCount = count;
+    }
+    return null;
+  }
+
+  function fmt(value, digits) {
+    if (value === null || value === undefined || Number.isNaN(value)) return "—";
+    return Number(value).toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function healthPill(value) {
+    const text = String(value || "");
+    if (text === "loaded") return pill("已加载", "ok");
+    if (text === "ready") return pill("就绪", "ok");
+    if (text === "asleep") return pill("休眠", "warn");
+    if (text.startsWith("error")) return pill(text, "err");
+    return pill(text, "muted");
+  }
+
+  /* ---------- 导航 ---------- */
+  function bindNav() {
+    for (const tab of document.querySelectorAll(".tab")) {
+      tab.onclick = () => {
+        for (const other of document.querySelectorAll(".tab")) other.classList.toggle("active", other === tab);
+        state.view = tab.dataset.view;
+        for (const view of document.querySelectorAll(".view")) view.classList.toggle("active", view.id === "view-" + state.view);
+        refresh();
+      };
+    }
+  }
+
+  /* ---------- 概览 ---------- */
+  function renderOverview() {
+    const health = state.health || { models: {} };
+    const healthBox = el("ov-health");
+    healthBox.innerHTML = "";
+    healthBox.appendChild(kv("已加载模型", health.loaded ? "是" : "否"));
+    healthBox.appendChild(kv("配置模型数", (state.config && state.config.models ? state.config.models.length : 0)));
+    healthBox.appendChild(kv("监听", `${(state.config && state.config.server ? state.config.server.host : "")}:${(state.config && state.config.server ? state.config.server.port : "")}`));
+    healthBox.appendChild(kv("日志级别", state.config ? state.config["log-level"] : ""));
+    for (const [name, value] of Object.entries(health.models || {})) {
+      const node = document.createElement("div");
+      node.className = "kv";
+      const k = document.createElement("span");
+      k.className = "k";
+      k.textContent = name;
+      node.append(k, healthPill(value));
+      healthBox.appendChild(node);
+    }
+
+    const metrics = state.metrics || {};
+    const counters = metrics.counters || [];
+    const gaugeValues = {};
+    for (const [name, samples] of Object.entries(metrics.gauges || {})) {
+      gaugeValues[name] = (samples || []).reduce((sum, item) => sum + (item.value || 0), 0);
+    }
+    const counterBox = el("ov-counters");
+    counterBox.innerHTML = "";
+    counterBox.appendChild(kv("运行中请求", gaugeValues.jingshe_requests_running || 0));
+    counterBox.appendChild(kv("等待中请求", gaugeValues.jingshe_requests_waiting || 0));
+    counterBox.appendChild(kv("执行槽位", gaugeValues.jingshe_request_slots || 0));
+    for (const item of counters) {
+      if (/tokens|requests|errors|cancelled/.test(item.name)) counterBox.appendChild(kv(item.name, fmt(item.value, 0)));
+    }
+
+    const histRows = [];
+    for (const hist of metrics.histograms || []) {
+      if (!hist.count) continue;
+      histRows.push([
+        hist.name,
+        hist.count,
+        fmt(hist.mean, 4),
+        fmt(percentile(hist.buckets, 0.5), 4),
+        fmt(percentile(hist.buckets, 0.95), 4),
+      ]);
+    }
+    const histHost = el("ov-histograms");
+    histHost.innerHTML = "";
+    histHost.appendChild(table(["指标", "样本", "均值", "p50", "p95"], histRows));
+
+    const slotRows = (state.slots && state.slots.data ? state.slots.data : []).map((slot) => [
+      slot.model,
+      slot.paused ? "已暂停" : "运行",
+      `${slot.active}/${slot.max_num_seqs}`,
+      `${slot.queued}${slot.max_queue ? "/" + slot.max_queue : ""}`,
+      slot.admitted,
+      slot.timed_out,
+      slot.rejected_full,
+      (slot.slots || []).map((item) => `${item.id}:${item.state}${item.task_id ? "(" + item.task_id.slice(-6) + ")" : ""}`).join(" "),
+    ]);
+    const slotHost = el("ov-slots");
+    slotHost.innerHTML = "";
+    slotHost.appendChild(table(["模型", "状态", "活跃/上限", "排队", "已准入", "超时", "拒满", "槽位"], slotRows));
+
+    const allHost = el("ov-all-counters");
+    allHost.innerHTML = "";
+    const showAll = el("ov-all").checked;
+    const rows = counters
+      .filter((item) => showAll || item.value !== 0)
+      .map((item) => [item.name, item.labels && Object.keys(item.labels).length ? JSON.stringify(item.labels) : "", fmt(item.value, 2)]);
+    allHost.appendChild(table(["计数器", "标签", "值"], rows));
+    el("uptime").textContent = metrics.uptime_seconds ? `运行 ${fmt(metrics.uptime_seconds / 60, 1)} 分钟` : "";
+  }
+
+  /* ---------- 模型 ---------- */
+  function modelFields() {
+    return ((state.catalog || {}).config_models || {}).ModelConfig || [];
+  }
+
+  function renderModels() {
+    const host = el("md-list");
+    host.innerHTML = "";
+    const models = (state.config && state.config.models) || [];
+    if (!models.length) {
+      host.innerHTML = '<div class="empty">配置文件里没有模型</div>';
+      return;
+    }
+    const fields = modelFields();
+    const health = (state.health || {}).models || {};
+    const slots = {};
+    for (const slot of (state.slots || {}).data || []) slots[slot.model] = slot;
+    for (const model of models) {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.style.background = "#131a22";
+      const head = document.createElement("div");
+      head.className = "card-head";
+      const title = document.createElement("h2");
+      title.textContent = model.name;
+      const right = document.createElement("div");
+      right.className = "row end";
+      right.appendChild(healthPill(health[model.name] || "unknown"));
+      const slot = slots[model.name];
+      if (slot) {
+        right.appendChild(pill(`活跃 ${slot.active}/${slot.max_num_seqs}`, slot.active ? "ok" : "muted"));
+        right.appendChild(pill(`排队 ${slot.queued}`, slot.queued ? "warn" : "muted"));
+        if (slot.paused) right.appendChild(pill("已暂停", "warn"));
+      }
+      head.append(title, right);
+      card.appendChild(head);
+
+      const grid = document.createElement("div");
+      grid.className = "kv-grid";
+      for (const field of fields) {
+        const value = model[field.alias || field.name];
+        grid.appendChild(kv(field.name, value));
+      }
+      card.appendChild(grid);
+
+      const actions = document.createElement("div");
+      actions.className = "row end";
+      actions.style.marginTop = "10px";
+      const buttons = [
+        ["加载", "/load", "primary"],
+        ["卸载", "/unload", ""],
+        ["休眠", "/sleep", ""],
+        ["唤醒/恢复", "/wake", ""],
+        ["暂停", "/pause", "danger"],
+      ];
+      for (const [label, path, kind] of buttons) {
+        const button = document.createElement("button");
+        button.className = "btn sm " + kind;
+        button.textContent = label;
+        button.onclick = async () => {
+          try {
+            const result = await api(path, { method: "POST", body: JSON.stringify({ model: model.name }) });
+            toast(`${label} ${model.name}：${JSON.stringify(result)}`, "ok");
+          } catch (err) {
+            toast(`${label} ${model.name} 失败：${err.message}`, "err");
+          }
+          refresh();
+        };
+        actions.appendChild(button);
+      }
+      const use = document.createElement("button");
+      use.className = "btn sm";
+      use.textContent = "在对话中使用";
+      use.onclick = () => {
+        state.currentModel = model.name;
+        const select = el("chat-model");
+        if (select) select.value = model.name;
+        document.querySelector('.tab[data-view="chat"]').click();
+      };
+      actions.appendChild(use);
+      card.appendChild(actions);
+      host.appendChild(card);
+    }
+
+    const slotRows = ((state.slots || {}).data || []).flatMap((slot) =>
+      (slot.slots || []).map((item) => [
+        slot.model,
+        item.id,
+        item.state,
+        item.task_id || "",
+        item.prompt_tokens || 0,
+        item.completion_tokens || 0,
+      ])
+    );
+    const queueRows = ((state.slots || {}).data || []).flatMap((slot) =>
+      (slot.queue || []).map((item) => [item.model, item.id.slice(-8), item.priority, item.endpoint])
+    );
+    const slotHost = el("md-slots");
+    slotHost.innerHTML = "";
+    const slotTable = table(["模型", "槽位", "状态", "任务", "prompt tokens", "completion tokens"], slotRows);
+    slotHost.appendChild(slotTable);
+    const queueTitle = document.createElement("div");
+    queueTitle.className = "hint";
+    queueTitle.style.margin = "10px 0 6px";
+    queueTitle.textContent = `等待队列（${queueRows.length}）`;
+    slotHost.appendChild(queueTitle);
+    slotHost.appendChild(table(["模型", "请求", "优先级", "端点"], queueRows));
+
+    const serverHost = el("md-server");
+    serverHost.innerHTML = "";
+    const server = (state.config || {}).server || {};
+    for (const field of ((state.catalog || {}).config_models || {}).ServerConfig || []) {
+      serverHost.appendChild(kv(field.name, server[field.alias || field.name]));
+    }
+    for (const field of ((state.catalog || {}).config_models || {}).ServiceConfig || []) {
+      if (field.name === "models" || field.name === "server") continue;
+      serverHost.appendChild(kv(field.name, (state.config || {})[field.alias || field.name]));
+    }
+  }
+
+  /* ---------- 工具 ---------- */
+  function initTools() {
+    const modelSelect = el("tl-model");
+    modelSelect.innerHTML = "";
+    for (const name of state.models) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      modelSelect.appendChild(option);
+    }
+    el("tl-tokenize").onclick = async () => {
+      try {
+        const result = await api("/tokenize", { method: "POST", body: JSON.stringify({ model: modelSelect.value, text: el("tl-text").value }) });
+        el("tl-tokens").textContent = JSON.stringify(result.tokens);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+    el("tl-detokenize").onclick = async () => {
+      const tokens = el("tl-ids").value.split(",").map((part) => Number(part.trim())).filter((value) => !Number.isNaN(value));
+      try {
+        const result = await api("/detokenize", { method: "POST", body: JSON.stringify({ model: modelSelect.value, tokens }) });
+        el("tl-dtext").textContent = result.content;
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+    el("ct-send").onclick = async () => {
+      try {
+        const messages = JSON.parse(el("ct-messages").value);
+        const body = { model: modelSelect.value, messages };
+        const system = el("ct-system").value.trim();
+        if (system) body.system = system;
+        const result = await api("/v1/messages/count_tokens", { method: "POST", body: JSON.stringify(body) });
+        el("ct-result").textContent = JSON.stringify(result, null, 2);
+      } catch (err) {
+        el("ct-result").textContent = "错误：" + err.message;
+      }
+    };
+
+    const rawSelect = el("raw-endpoint");
+    rawSelect.innerHTML = "";
+    for (const endpoint of state.catalog.endpoints) {
+      const option = document.createElement("option");
+      option.value = endpoint.id;
+      option.textContent = `${endpoint.title} ${endpoint.path}`;
+      rawSelect.appendChild(option);
+    }
+    const fill = () => {
+      const endpoint = state.catalog.endpoints.find((item) => item.id === rawSelect.value);
+      const body = JSC.state.form.build({ model: state.currentModel });
+      const messages = JSC.state.messages.map((m) => ({ role: m.role, content: m.content }));
+      if (endpoint.id === "completion") body.prompt = messages.map((m) => `${m.role}: ${m.content}`).join("\n");
+      else body.messages = messages;
+      el("raw-body").value = JSON.stringify(body, null, 2);
+    };
+    el("raw-fill").onclick = fill;
+    rawSelect.onchange = fill;
+    el("raw-send").onclick = async () => {
+      let body;
+      try {
+        body = JSON.parse(el("raw-body").value);
+      } catch (err) {
+        toast("请求体不是合法 JSON：" + err.message, "err");
+        return;
+      }
+      const endpoint = state.catalog.endpoints.find((item) => item.id === rawSelect.value);
+      el("raw-status").textContent = "请求中…";
+      try {
+        const response = await request(endpoint.path, { method: "POST", body: JSON.stringify(body), stream: Boolean(body.stream) });
+        const text = await response.text();
+        el("raw-response").textContent = `HTTP ${response.status}\n${text}`;
+        el("raw-status").textContent = "";
+      } catch (err) {
+        el("raw-status").textContent = "失败";
+        toast(err.message, "err");
+      }
+    };
+    fill();
+  }
+
+  /* ---------- 参数页 ---------- */
+  function initParams() {
+    const source = el("pm-source");
+    source.innerHTML = "";
+    const options = [["all", "全部"]];
+    for (const endpoint of state.catalog.endpoints) {
+      const title = `${endpoint.title} · ${endpoint.method} ${endpoint.path}`;
+      options.push([title, title]);
+    }
+    for (const name of Object.keys(state.catalog.config_models || {})) options.push(["配置 · " + name, "配置 · " + name]);
+    for (const [value, label] of options) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      source.appendChild(option);
+    }
+    const render = () => JSP.renderDoc(el("pm-body"), state.catalog, source.value, el("pm-search").value);
+    source.onchange = render;
+    el("pm-search").oninput = render;
+    render();
+  }
+
+  /* ---------- 刷新 ---------- */
+  async function refresh() {
+    try {
+      const [health, metrics, slots] = await Promise.all([
+        api("/health"),
+        api("/metrics?format=json"),
+        api("/slots"),
+      ]);
+      state.health = health;
+      state.metrics = metrics;
+      state.slots = slots;
+      el("conn-state").textContent = "已连接";
+      el("conn-state").className = "pill ok";
+      if (state.view === "overview") renderOverview();
+      if (state.view === "models") renderModels();
+    } catch (err) {
+      el("conn-state").textContent = "连接失败";
+      el("conn-state").className = "pill err";
+      if (state.view === "overview" || state.view === "models") toast("刷新失败：" + err.message, "err");
+    }
+  }
+
+  async function boot() {
+    bindNav();
+    el("api-key").value = localStorage.getItem("jingshe.apikey") || "";
+    el("api-key").onchange = () => {
+      localStorage.setItem("jingshe.apikey", el("api-key").value.trim());
+      refresh();
+    };
+    el("ov-refresh").onclick = refresh;
+    el("ov-all").onchange = renderOverview;
+    try {
+      state.catalog = await api("/params");
+      state.config = await api("/config");
+      state.models = (state.config.models || []).map((model) => model.name);
+      state.currentModel = state.models[0] || "";
+      JSC.init({ catalog: state.catalog, models: state.models, currentModel: state.currentModel });
+      initTools();
+      initParams();
+      await refresh();
+      state.timer = setInterval(() => {
+        if (state.view === "overview" || (state.view === "models" && el("md-auto").checked)) refresh();
+      }, 3000);
+    } catch (err) {
+      el("conn-state").textContent = "未连接";
+      el("conn-state").className = "pill err";
+      toast("初始化失败：" + err.message, "err");
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})(window);

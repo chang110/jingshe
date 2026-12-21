@@ -52,3 +52,29 @@ def test_api_key_is_enforced():
         assert c.get("/v1/models").status_code == 401
         assert c.get("/v1/models", headers={"Authorization": "Bearer secret"}).status_code == 200
         assert c.get("/health").status_code == 200
+
+
+def test_console_is_served():
+    with client() as c:
+        assert c.get("/").status_code == 200
+        assert "jingshe" in c.get("/ui/").text
+        for asset in ("/ui/app.css", "/ui/app.js", "/ui/chat.js", "/ui/params.js"):
+            assert c.get(asset).status_code == 200
+
+
+def test_params_catalog_covers_request_fields():
+    with client() as c:
+        catalog = c.get("/params").json()
+        chat = next(endpoint for endpoint in catalog["endpoints"] if endpoint["id"] == "chat")
+        names = {field["name"] for section in chat["sections"] for field in section["fields"]}
+        assert {"model", "messages", "temperature", "top_p", "max_tokens", "stop"} <= names
+        model = next(field for field in chat["sections"][0]["fields"] if field["name"] == "model")
+        assert model["required"] and not model["has_default"]
+
+
+def test_config_endpoint_redacts_api_keys():
+    with client(api_keys=["secret"]) as c:
+        assert c.get("/config").status_code == 401
+        data = c.get("/config", headers={"Authorization": "Bearer secret"}).json()
+        assert data["server"]["api-keys"] == ["***"]
+        assert data["models"][0]["name"] == "tiny"

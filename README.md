@@ -15,6 +15,7 @@ NPU 推理服务：对外提供 OpenAI Chat Completions / Completions 与 Anthro
 | [接口](docs/zh/api.md) | HTTP 接口、请求/响应字段、流式、鉴权、错误码 |
 | [后端](docs/zh/backends.md) | 后端契约、OpenVINO/mock 实现、模型包要求、新增后端步骤 |
 | [开发](docs/zh/development.md) | 环境准备、测试、原生内核构建、`doctor` 排障 |
+| [控制台](docs/zh/web-ui.md) | 内置 Web 界面：概览、对话、模型、工具与参数目录 |
 
 ## 目录
 
@@ -36,6 +37,8 @@ src/jingshe/
     app.py               # HTTP 路由、SSE、控制接口与错误响应
     generation.py        # 请求校验/模板渲染、输出装配、取消与指标记录
     schemas.py           # OpenAI / Anthropic 请求体
+    webui.py             # 参数目录（由请求体 schema 生成）与静态资源挂载
+    static/              # Web 控制台：index.html / app.css / app.js / chat.js / params.js
 native/
   CMakeLists.txt
   include/jingshe/backend.h   # 内核侧契约，与 Python 层一一对应
@@ -60,7 +63,7 @@ Copy-Item jingshe_config.example.json jingshe_config.json
 
 ## 当前状态
 
-已完成：配置校验、后端抽象与懒加载、`doctor` 自检；OpenAI Chat Completions / Completions、Anthropic Messages 及 SSE 流式；模型自己的 Jinja2 `chat_template`、thinking 输出、`<tool_call>` 工具调用解析、客户端取消；真实 tokenizer 计数（`native` 与 `mock`；不提供 tokenizer 的模型回退为字符数）；stop 序列、logprobs 与 `logit_bias`；基座为 `jesdga95/basalt` 的采样链（惩罚、top-k、top-a、TFS、typical、top-p、min-p、dynamic temperature、smoothing、XTC、Philox）；每模型 `max-num-seqs` 准入队列与超时、pause/resume、sleep/wake、load/unload；请求/排队/模型状态指标与 `/metrics` Prometheus 文本。
+已完成：配置校验、后端抽象与懒加载、`doctor` 自检；OpenAI Chat Completions / Completions、Anthropic Messages 及 SSE 流式；模型自己的 Jinja2 `chat_template`、thinking 输出、`<tool_call>` 工具调用解析、客户端取消；真实 tokenizer 计数（`native` 与 `mock`；不提供 tokenizer 的模型回退为字符数）；stop 序列、logprobs 与 `logit_bias`；基座为 `jesdga95/basalt` 的采样链（惩罚、top-k、top-a、TFS、typical、top-p、min-p、dynamic temperature、smoothing、XTC、Philox）；每模型 `max-num-seqs` 准入队列与超时、pause/resume、sleep/wake、load/unload；请求/排队/模型状态指标与 `/metrics` Prometheus 文本；内置 Web 控制台（`/ui/`）提供概览、对话、模型生命周期、分词工具与由请求体 schema 生成的参数目录。
 
 已知限制：Python `openvino` 后端仍只做设备探测与编译，不生成 token；OpenAI 仅支持 `n=1`、自动或关闭工具选择；Anthropic 的 `budget_tokens` 不映射为独立长度上限；未做真实 NPU 上的多样本数值对照；取消被观测到后原生推理循环会尽快停止。
 
@@ -81,6 +84,7 @@ Reference project: [jesdga95/basalt](https://github.com/jesdga95/basalt) (C++ en
 | [API](docs/en/api.md) | HTTP endpoints, request/response fields, streaming, auth, error codes |
 | [Backends](docs/en/backends.md) | Backend contract, OpenVINO/mock implementations, model package requirements, adding a backend |
 | [Development](docs/en/development.md) | Environment setup, tests, native kernel build, `doctor` troubleshooting |
+| [Web console](docs/en/web-ui.md) | Built-in UI: overview, chat, models, tools and the parameter catalog |
 
 ### Quick start
 
@@ -96,6 +100,6 @@ Without an NPU or OpenVINO installed, set `backend` to `mock` in a model entry a
 
 ### Status
 
-Done: config validation, backend abstraction and lazy loading, `doctor`; OpenAI Chat Completions / Completions, Anthropic Messages and SSE streaming; the model's own Jinja2 `chat_template`, thinking output, `<tool_call>` parsing and client cancellation; tokenizer-based token counts (`native` and `mock`, with a character-count fallback for models without a tokenizer); stop sequences, logprobs and `logit_bias`; a sampling chain ported from `jesdga95/basalt` (penalties, top-k, top-a, TFS, typical, top-p, min-p, dynamic temperature, smoothing, XTC, Philox); per-model `max-num-seqs` admission queues with timeouts, pause/resume, sleep/wake and load/unload; request/queue/model metrics and `/metrics` in Prometheus text format.
+Done: config validation, backend abstraction and lazy loading, `doctor`; OpenAI Chat Completions / Completions, Anthropic Messages and SSE streaming; the model's own Jinja2 `chat_template`, thinking output, `<tool_call>` parsing and client cancellation; tokenizer-based token counts (`native` and `mock`, with a character-count fallback for models without a tokenizer); stop sequences, logprobs and `logit_bias`; a sampling chain ported from `jesdga95/basalt` (penalties, top-k, top-a, TFS, typical, top-p, min-p, dynamic temperature, smoothing, XTC, Philox); per-model `max-num-seqs` admission queues with timeouts, pause/resume, sleep/wake and load/unload; request/queue/model metrics and `/metrics` in Prometheus text format; a built-in web console at `/ui/` with an overview, chat, model lifecycle, tokenizer tools and a parameter catalog generated from the request schemas.
 
 Known limits: the Python `openvino` backend only probes devices and compiles, it does not generate; OpenAI supports `n=1` and automatic or disabled tool choice only; Anthropic `budget_tokens` is not mapped to a separate length limit; sampling variants have not been numerically compared against basalt on real NPU hardware; cancellation is cooperative and stops the native loop as soon as it is observed.

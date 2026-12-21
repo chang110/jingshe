@@ -24,6 +24,7 @@ native/install/
 .idea/
 
 # Local config with machine-specific paths
+jingshe_config.json
 jingshe_config.local.json
 # Local run artifacts
 .tmp-run/
