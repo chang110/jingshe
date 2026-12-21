@@ -246,6 +246,9 @@ mark { background: #3d3410; color: #ffd76a; border-radius: 3px; }
 
 @media (max-width: 880px) { .dash { grid-template-columns: 1fr; gap: 22px; } }
 
+/* Below this width the top bar wraps; drop the nav off the right edge so it aligns left. */
+@media (max-width: 900px) { .nav { margin-left: 0; } }
+
 /* ---------- toasts ---------- */
 #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
 .toast { background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 12px; font-size: 13px; box-shadow: 0 6px 20px #0006; word-break: break-word; }
