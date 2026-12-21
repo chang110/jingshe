@@ -15,7 +15,7 @@
   <nav class="nav" id="nav">
     <button class="nav-item active" data-view="overview">控制台</button>
     <button class="nav-item" data-view="models">模型</button>
-    <button class="nav-item" data-view="chat">聊天</button>
+    <button class="nav-item chatnav" data-view="chat" aria-controls="chat" aria-expanded="false">聊天</button>
     <button class="nav-item" data-view="tools">工具</button>
     <button class="nav-item" data-view="params">参数</button>
   </nav>
@@ -80,55 +80,45 @@
     </div>
   </section>
 
-  <!-- 聊天 -->
-  <section class="view" id="view-chat">
+  <!-- 聊天抽屉：点顶栏「聊天」滑出，再点收起 -->
+  <aside class="chat-drawer" id="chat" inert>
     <div class="chat-layout">
-      <div class="chat-main">
-        <div class="card">
-          <div class="card-head">
-            <h2>对话</h2>
-            <div class="row end">
-              <label class="field inline sm">模型
-                <select id="chat-model"></select>
-              </label>
-              <label class="field inline sm">端点
-                <select id="chat-endpoint"></select>
-              </label>
-              <label class="field inline sm"><input type="checkbox" id="chat-raw-mode"> 原始 JSON</label>
-            </div>
-          </div>
-          <div id="chat-conversation" class="conversation"></div>
-          <div id="chat-raw" class="hidden">
-            <textarea id="chat-raw-body" class="code" spellcheck="false"></textarea>
-          </div>
-          <div class="composer">
-            <div class="row wrap">
-              <label class="field inline sm grow">系统提示
-                <input id="chat-system" type="text" placeholder="可选，作为第一条 system 消息">
-              </label>
-              <label class="field inline sm">角色
-                <select id="chat-role">
-                  <option value="user">user</option>
-                  <option value="assistant">assistant</option>
-                </select>
-              </label>
-              <label class="field inline sm"><input type="checkbox" id="chat-stream" checked> 流式</label>
-            </div>
-            <textarea id="chat-input" class="code" rows="3" placeholder="输入内容，Ctrl+Enter 发送"></textarea>
-            <div class="row end wrap">
-              <span id="chat-status" class="hint"></span>
-              <button class="btn sm" id="chat-stop" disabled>停止</button>
-              <button class="btn sm" id="chat-clear">清空</button>
-              <button class="btn primary sm" id="chat-send">发送</button>
-            </div>
-          </div>
+      <div class="chat-main card flat chat-panel">
+        <div class="chat-head">
+          <label class="field inline sm">模型
+            <select id="chat-model"></select>
+          </label>
+          <label class="field inline sm">端点
+            <select id="chat-endpoint"></select>
+          </label>
+          <label class="field inline sm"><input type="checkbox" id="chat-raw-mode"> 原始 JSON</label>
+          <div class="spacer"></div>
+          <span id="chat-status" class="hint"></span>
+          <button class="btn sm" id="chat-params-btn" aria-controls="chat-side" aria-expanded="false">参数<span id="chat-params-badge" class="badge"></span></button>
+          <button class="btn sm" id="chat-stop" disabled>停止</button>
+          <button class="btn sm" id="chat-clear">清空</button>
         </div>
-        <div class="card">
-          <div class="card-head"><h2>响应</h2><span class="hint" id="chat-timings"></span></div>
-          <pre id="chat-response" class="code pre scroll"></pre>
+        <div id="chat-conversation" class="conversation"></div>
+        <div id="chat-raw" class="hidden chat-raw">
+          <textarea id="chat-raw-body" class="code" spellcheck="false"></textarea>
+        </div>
+        <div class="composer">
+          <div class="composer-row">
+            <textarea id="chat-input" class="code" rows="2" placeholder="给模型发消息，Ctrl+Enter 发送"></textarea>
+            <button class="btn primary" id="chat-send">发送</button>
+          </div>
+          <div class="composer-foot">
+            <input id="chat-system" type="text" placeholder="系统提示（可选）">
+            <select id="chat-role">
+              <option value="user">user</option>
+              <option value="assistant">assistant</option>
+            </select>
+            <label class="field inline sm"><input type="checkbox" id="chat-stream" checked> 流式</label>
+            <span id="chat-timings" class="hint mono right"></span>
+          </div>
         </div>
       </div>
-      <aside class="chat-side">
+      <aside class="chat-side hidden" id="chat-side">
         <div class="card">
           <div class="card-head">
             <h2>参数</h2>
@@ -145,7 +135,7 @@
         </div>
       </aside>
     </div>
-  </section>
+  </aside>
 
   <!-- 模型 -->
   <section class="view" id="view-models">

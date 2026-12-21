@@ -159,15 +159,42 @@
   }
 
   /* ---------- 导航 ---------- */
+  /* 聊天抽屉：顶栏「聊天」按钮开合，Esc 收起 */
+  function toggleChat(force) {
+    const drawer = el("chat");
+    const open = force === undefined ? !drawer.classList.contains("open") : force;
+    drawer.classList.toggle("open", open);
+    drawer.inert = !open;
+    const nav = document.querySelector('.nav-item[data-view="chat"]');
+    nav.classList.toggle("active", open);
+    nav.setAttribute("aria-expanded", String(open));
+    if (open) setTimeout(() => el("chat-input").focus(), 0);
+  }
+
+  /* 抽屉贴在顶栏下沿，顶栏换行时高度会变 */
+  function trackTopBar() {
+    const bar = document.querySelector(".topbar");
+    const apply = () => document.documentElement.style.setProperty("--topbar-h", bar.offsetHeight + "px");
+    apply();
+    if (global.ResizeObserver) new ResizeObserver(apply).observe(bar);
+    else global.addEventListener("resize", apply);
+  }
+
   function bindNav() {
+    trackTopBar();
     for (const tab of document.querySelectorAll(".nav-item")) {
       tab.onclick = () => {
+        if (tab.dataset.view === "chat") return toggleChat();
+        toggleChat(false);
         for (const other of document.querySelectorAll(".nav-item")) other.classList.toggle("active", other === tab);
         state.view = tab.dataset.view;
         for (const view of document.querySelectorAll(".view")) view.classList.toggle("active", view.id === "view-" + state.view);
         refresh();
       };
     }
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") toggleChat(false);
+    });
     for (const tab of document.querySelectorAll(".subtab")) {
       tab.onclick = () => {
         for (const other of document.querySelectorAll(".subtab")) other.classList.toggle("active", other === tab);

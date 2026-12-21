@@ -55,30 +55,55 @@
     const box = el("chat-conversation");
     box.innerHTML = "";
     if (!state.messages.length) {
-      box.innerHTML = '<div class="empty">还没有消息。输入内容后点「发送」，或用 Ctrl+Enter。</div>';
+      box.innerHTML = '<div class="empty">发条消息试试已加载的模型。</div>';
       return;
     }
     for (const message of state.messages) {
+      const assistant = message.role === "assistant";
       const node = document.createElement("div");
-      node.className = "msg " + (message.role || "user");
-      const who = document.createElement("div");
-      who.className = "who";
-      who.textContent = message.role + (message.pending ? " · 生成中" : "");
-      const body = document.createElement("div");
-      body.className = "body";
-      body.textContent = message.content || "";
-      node.append(who, body);
+      node.className = "cm " + (assistant ? "a" : "u");
+
+      const bubble = document.createElement("div");
+      bubble.className = "bb";
       if (message.reasoning) {
-        const think = document.createElement("div");
-        think.className = "thinking";
-        think.textContent = "思考：" + message.reasoning;
-        node.appendChild(think);
+        const think = document.createElement("details");
+        think.className = "thk";
+        think.open = Boolean(message.pending);
+        const sum = document.createElement("summary");
+        sum.textContent = "思考";
+        const text = document.createElement("div");
+        text.textContent = message.reasoning;
+        think.append(sum, text);
+        bubble.appendChild(think);
       }
+      const body = document.createElement("div");
+      body.className = "txt";
+      body.textContent = message.content || "";
+      bubble.appendChild(body);
       if (message.toolCalls && message.toolCalls.length) {
         const tools = document.createElement("div");
         tools.className = "tools";
         tools.textContent = message.toolCalls.map((c) => `${c.name} ${c.arguments || ""}`).join("\n");
-        node.appendChild(tools);
+        bubble.appendChild(tools);
+      }
+      node.appendChild(bubble);
+
+      if (assistant) {
+        if (message.raw) {
+          const raw = document.createElement("details");
+          raw.className = "raw";
+          const sum = document.createElement("summary");
+          sum.textContent = "响应 JSON";
+          const pre = document.createElement("pre");
+          pre.className = "code pre scroll";
+          pre.textContent = message.raw;
+          raw.append(sum, pre);
+          node.appendChild(raw);
+        }
+        const st = document.createElement("div");
+        st.className = "st";
+        st.textContent = message.pending ? "生成中…" : [message.stats, message.error].filter(Boolean).join(" · ");
+        node.appendChild(st);
       }
       box.appendChild(node);
     }
@@ -90,6 +115,23 @@
       if (state.messages[i].role === "assistant" && state.messages[i].pending) return state.messages[i];
     }
     return null;
+  }
+
+  /* ---------- 参数面板：默认收起，点「参数」再展开 ---------- */
+  function syncBadge() {
+    const badge = el("chat-params-badge");
+    if (!badge || !state.form) return;
+    const count = state.form.changed().length;
+    badge.textContent = count ? String(count) : "";
+  }
+
+  function toggleSide(force) {
+    const side = el("chat-side");
+    const open = force === undefined ? side.classList.contains("hidden") : Boolean(force);
+    side.classList.toggle("hidden", !open);
+    document.querySelector(".chat-main").classList.toggle("with-side", open);
+    el("chat-params-btn").setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) syncBadge();
   }
 
   /* ---------- 请求体 ---------- */
@@ -125,6 +167,10 @@
       if (body.max_tokens === undefined) body.max_tokens = 1024;
     }
     body.stream = el("chat-stream").checked;
+    // 流式默认要 usage，气泡下才能算出 token 数与速率
+    if (body.stream && spec.id !== "messages") {
+      body.stream_options = Object.assign({ include_usage: true }, body.stream_options || {});
+    }
     return body;
   }
 
@@ -168,7 +214,6 @@
     el("chat-send").disabled = true;
     el("chat-stop").disabled = false;
     el("chat-status").textContent = "请求中…";
-    el("chat-response").textContent = "";
     state.controller = new AbortController();
     const started = performance.now();
     try {
@@ -189,15 +234,18 @@
       }
       if (body.stream) {
         await readSse(response, (event, payload) => handleStreamEvent(spec, payload, event));
+        const last = state.messages[state.messages.length - 1];
+        if (last) showStreamStats(last, started);
       } else {
         const text = await response.text();
         let parsed = null;
         try {
           parsed = JSON.parse(text);
         } catch (err) { /* 原样展示 */ }
-        el("chat-response").textContent = parsed ? JSON.stringify(parsed, null, 2) : text;
+        const pending = lastAssistant();
+        if (pending) pending.raw = parsed ? JSON.stringify(parsed, null, 2) : text;
         absorbNonStream(spec, parsed);
-        showTimings(parsed && (parsed.timings || parsed.usage), started);
+        showTimings(parsed && (parsed.timings || parsed.usage), started, lastAssistant());
       }
       el("chat-status").textContent = "";
     } catch (err) {
@@ -278,24 +326,39 @@
       if (payload.usage) pending.usage = payload.usage;
       if (choice.finish_reason) pending.finishReason = choice.finish_reason;
     }
+    if (pending.content && !pending.firstTokenAt) pending.firstTokenAt = performance.now();
     renderConversation();
     return true;
   }
 
-  function showTimings(info, started) {
-    const node = el("chat-timings");
-    if (!info) {
-      node.textContent = `${((performance.now() - started) / 1000).toFixed(2)}s`;
-      return;
-    }
-    const timing = info.timings || {};
-    const usage = info.usage || {};
+  /* 流式结束时，用累计 usage 与墙钟时间补一行气泡下的统计 */
+  function showStreamStats(message, started) {
+    const secs = (performance.now() - started) / 1000;
+    const out = (message.usage || {}).completion_tokens || 0;
     const bits = [];
-    if (timing.prompt_n) bits.push(`prompt ${timing.prompt_n} tok / ${Math.round(timing.prompt_per_second || 0)} t/s`);
-    if (timing.predicted_n) bits.push(`decode ${timing.predicted_n} tok / ${(timing.predicted_per_second || 0).toFixed(1)} t/s`);
-    if (timing.time_to_first_token_ms) bits.push(`TTFT ${Math.round(timing.time_to_first_token_ms)}ms`);
-    if (usage.total_tokens) bits.push(`total ${usage.total_tokens} tok`);
-    node.textContent = bits.join(" · ") || `${((performance.now() - started) / 1000).toFixed(2)}s`;
+    if (out) {
+      bits.push(`${out} tok`);
+      if (secs > 0) bits.push(`${(out / secs).toFixed(1)} tok/s`);
+    }
+    if (message.firstTokenAt) bits.push(`TTFT ${Math.round(message.firstTokenAt - started)}ms`);
+    const text = bits.join(" · ") || `${secs.toFixed(2)}s`;
+    el("chat-timings").textContent = text;
+    message.stats = text;
+  }
+
+  function showTimings(info, started, message) {
+    const bits = [];
+    if (info) {
+      const timing = info.timings || {};
+      const usage = info.usage || {};
+      if (timing.prompt_n) bits.push(`prompt ${timing.prompt_n} tok / ${Math.round(timing.prompt_per_second || 0)} t/s`);
+      if (timing.predicted_n) bits.push(`decode ${timing.predicted_n} tok / ${(timing.predicted_per_second || 0).toFixed(1)} t/s`);
+      if (timing.time_to_first_token_ms) bits.push(`TTFT ${Math.round(timing.time_to_first_token_ms)}ms`);
+      if (usage.total_tokens) bits.push(`total ${usage.total_tokens} tok`);
+    }
+    const text = bits.join(" · ") || `${((performance.now() - started) / 1000).toFixed(2)}s`;
+    el("chat-timings").textContent = text;
+    if (message) message.stats = text;
   }
 
   /* ---------- 初始化 ---------- */
@@ -328,10 +391,12 @@
     });
     state.form.onChange((name) => {
       if (name === "stream") el("chat-stream").checked = Boolean(state.form.values.get("stream"));
+      syncBadge();
       if (el("chat-raw-mode").checked) el("chat-raw-body").value = rawBodyText();
     });
     state.form.setCatalog(endpointSpec(state.endpoint));
-    el("chat-stream").checked = Boolean(state.form.values.get("stream"));
+    el("chat-stream").checked = true;
+    syncBadge();
     el("chat-stream").onchange = () => {
       state.form.values.set("stream", el("chat-stream").checked);
       state.form.render();
@@ -340,17 +405,21 @@
     select.onchange = () => {
       state.endpoint = select.value;
       state.form.setCatalog(endpointSpec(state.endpoint));
+      syncBadge();
       if (el("chat-raw-mode").checked) el("chat-raw-body").value = rawBodyText();
     };
     el("chat-advanced").onchange = () => state.form.render();
-    el("chat-diff").onchange = () => state.form.updateCount();
+    el("chat-diff").onchange = () => {
+      state.form.updateCount();
+      syncBadge();
+    };
     el("chat-params-reset").onclick = () => state.form.resetAll();
+    el("chat-params-btn").onclick = () => toggleSide();
     el("chat-send").onclick = send;
     el("chat-stop").onclick = () => state.controller && state.controller.abort();
     el("chat-clear").onclick = () => {
       state.messages = [];
       renderConversation();
-      el("chat-response").textContent = "";
       el("chat-timings").textContent = "";
     };
     el("chat-raw-mode").onchange = () => {
@@ -365,6 +434,26 @@
         send();
       }
     });
+    // Esc 先收参数面板，收完才轮到抽屉
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        if (event.key !== "Escape" || el("chat-side").classList.contains("hidden")) return;
+        event.stopImmediatePropagation();
+        event.stopPropagation();
+        toggleSide(false);
+      },
+      true,
+    );
+    document.addEventListener(
+      "click",
+      (event) => {
+        const side = el("chat-side");
+        if (side.classList.contains("hidden") || side.contains(event.target) || event.target.closest("#chat-params-btn")) return;
+        toggleSide(false);
+      },
+      true,
+    );
     renderConversation();
   }
 
