@@ -466,6 +466,136 @@
     render();
   }
 
+  /* ---------- 实时吞吐 ---------- */
+  const Live = (() => {
+    const WINDOW_SECONDS = 180;
+    const decode = [];
+    const prefill = [];
+    let lastTs = 0;
+
+    function push(series, t, v) {
+      series.push({ t, v });
+      while (series.length && t - series[0].t > WINDOW_SECONDS) series.shift();
+    }
+
+    function inFlight(slots) {
+      const out = { decodeTps: 0, tokens: 0, generating: 0, queued: 0, active: 0, limit: 0 };
+      for (const group of slots || []) {
+        out.active += group.active || 0;
+        out.queued += group.queued || 0;
+        out.limit += group.max_num_seqs || 0;
+        for (const slot of group.slots || []) {
+          if (slot.state === "generating") {
+            out.generating += 1;
+            out.decodeTps += slot.tokens_per_second || 0;
+            out.tokens += slot.completion_tokens || 0;
+          }
+        }
+      }
+      return out;
+    }
+
+    function niceMax(v) {
+      if (!(v > 0)) return 1;
+      const exp = Math.pow(10, Math.floor(Math.log10(v)));
+      for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
+        if (v <= m * exp) return m * exp;
+      }
+      return 10 * exp;
+    }
+
+    function scaleText(v) {
+      return v >= 1000 ? Math.round(v / 1000) + "k" : String(Math.round(v * 10) / 10);
+    }
+
+    function draw(id, series, now) {
+      const canvas = el(id);
+      if (!canvas) return 1;
+      const dpr = window.devicePixelRatio || 1;
+      const width = canvas.clientWidth || 600;
+      const height = 150;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      let peak = 0;
+      for (const point of series) peak = Math.max(peak, point.v);
+      const yMax = niceMax(peak);
+      const start = now - WINDOW_SECONDS;
+      const xOf = (t) => ((t - start) / WINDOW_SECONDS) * width;
+      const yOf = (v) => height - (Math.min(v, yMax) / yMax) * (height - 6) - 1;
+      ctx.strokeStyle = "#2b3644";
+      ctx.beginPath();
+      ctx.moveTo(0, height - 1);
+      ctx.lineTo(width, height - 1);
+      ctx.stroke();
+      if (!series.length) return yMax;
+      ctx.beginPath();
+      ctx.moveTo(xOf(series[0].t), height - 1);
+      for (const point of series) ctx.lineTo(xOf(point.t), yOf(point.v));
+      ctx.lineTo(xOf(series[series.length - 1].t), height - 1);
+      ctx.closePath();
+      ctx.fillStyle = "#ffffff14";
+      ctx.fill();
+      ctx.beginPath();
+      series.forEach((point, i) => (i ? ctx.lineTo(xOf(point.t), yOf(point.v)) : ctx.moveTo(xOf(point.t), yOf(point.v))));
+      ctx.strokeStyle = "#c8d3e0";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      return yMax;
+    }
+
+    function paint(flight, recent) {
+      const last = recent.length ? recent[recent.length - 1] : null;
+      const live = flight.generating > 0;
+      const decodeValue = live ? flight.decodeTps : last ? last.decode_tps || 0 : 0;
+      const prefillValue = live ? 0 : last ? last.prefill_tps || 0 : 0;
+      el("lv-decode").textContent = decodeValue >= 100 ? String(Math.round(decodeValue)) : decodeValue.toFixed(1);
+      el("lv-prefill").textContent = Math.round(prefillValue).toLocaleString("en-US");
+      el("lv-decode-tag").textContent = live ? "实时" : "上次请求";
+      el("lv-prefill-tag").textContent = live ? "实时" : "上次请求";
+      const slotsText = flight.limit + " 个槽位 · " + (live ? "生成中 " + flight.generating : "空闲");
+      el("lv-decode-sub").textContent = live ? slotsText + " · 已生成 " + flight.tokens + " tok" : slotsText;
+      if (last) {
+        const cached = last.prompt_tokens ? Math.round(((last.cached_tokens || 0) / last.prompt_tokens) * 100) : 0;
+        let sub = "上次提示词 " + (last.prompt_tokens || 0).toLocaleString("en-US") + " tok · 用时 " + ((last.wall_ms || 0) / 1000).toFixed(2) + " s";
+        if (cached > 0) sub += " · " + cached + "% 已缓存";
+        el("lv-prefill-sub").textContent = sub;
+      } else {
+        el("lv-prefill-sub").textContent = "暂无请求";
+      }
+      el("lv-axis-start").textContent = "-" + WINDOW_SECONDS + "s";
+      const now = Date.now() / 1000;
+      el("lv-decode-scale").textContent = scaleText(draw("lv-decode-chart", decode, now));
+      el("lv-prefill-scale").textContent = scaleText(draw("lv-prefill-chart", prefill, now));
+    }
+
+    async function tick() {
+      let data;
+      try {
+        data = await api("/stats/live");
+      } catch (err) {
+        return;
+      }
+      const now = data.now || Date.now() / 1000;
+      const recent = data.recent || [];
+      for (const sample of recent) {
+        const ts = sample.ts || 0;
+        if (ts <= lastTs) continue;
+        lastTs = ts;
+        push(decode, ts, sample.decode_tps || 0);
+        push(prefill, ts, sample.prefill_tps || 0);
+      }
+      const flight = inFlight(data.slots);
+      push(decode, now, flight.generating ? flight.decodeTps : 0);
+      push(prefill, now, 0);
+      paint(flight, recent);
+    }
+
+    return { start: () => tick(), tick };
+  })();
+
   /* ---------- 刷新 ---------- */
   async function refresh() {
     try {
@@ -509,6 +639,7 @@
       state.timer = setInterval(() => {
         if (state.view === "overview" || (state.view === "models" && el("md-auto").checked)) refresh();
       }, 3000);
+      setInterval(Live.tick, 1000);
     } catch (err) {
       el("conn-state").textContent = "未连接";
       el("conn-state").className = "pill err";

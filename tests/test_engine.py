@@ -95,7 +95,16 @@ def test_native_load_forwards_npu_windows_and_clamps_effective_context(monkeypat
     assert calls == [
         (
             ("fake-ir", "fake-ir", "NPU"),
-            {"max_context": 8192, "npu_max_prompt_len": 256, "npu_min_response_len": 64, "npu_compiler_dq": -1},
+            {
+                "max_context": 8192,
+                "npu_max_prompt_len": 256,
+                "npu_min_response_len": 64,
+                "npu_compiler_dq": -1,
+                "npu_fold": -1,
+                "npu_spec_tokens": 0,
+                "npu_tiles": 0,
+                "npu_prefill_hint": "",
+            },
         )
     ]
     assert model.max_context == 576

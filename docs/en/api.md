@@ -15,6 +15,7 @@ All endpoints live in one process. When `api-keys` is configured, every route ex
 | `POST /tokenize`, `/v1/tokenize` | `{model,text}` → `{tokens:[int]}` |
 | `POST /detokenize`, `/v1/detokenize` | `{model,tokens:[int]}` → `{content}`; 400 without a tokenizer |
 | `GET /slots` | Per-model slots, waiting queue and admission/timeout/rejection counters |
+| `GET /stats/live` | `{now, slots, recent}`; `recent` holds samples of recently finished requests (`?window=` caps the count, 1–1000, default 600) for the live throughput charts |
 | `GET /status`, `/v1/status` | `{object:"status", health, slots}` |
 | `GET /metrics` | JSON by default; `?format=prometheus` or `Accept: text/plain` selects Prometheus text |
 

@@ -189,6 +189,21 @@ pre.pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .doc-block .desc { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
 mark { background: #3d3410; color: #ffd76a; border-radius: 3px; }
 
+/* ---------- live throughput ---------- */
+.live { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; margin-bottom: 14px; }
+.live-col { min-width: 0; }
+.live-label { color: var(--muted); font-size: 12px; letter-spacing: .04em; }
+.live-label .tag { margin-left: 6px; font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.live-value { font-family: var(--mono); font-size: 40px; line-height: 1.15; font-weight: 600; letter-spacing: -.01em; }
+.live-value .unit { font-size: 14px; font-weight: 400; color: var(--muted); margin-left: 8px; }
+.live-sub { color: var(--muted); font-size: 12px; }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.chart { position: relative; min-width: 0; }
+.chart canvas { width: 100%; height: 150px; display: block; }
+.chart-scale { position: absolute; top: 0; right: 0; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+.chart-axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
+@media (max-width: 900px) { .live, .charts { grid-template-columns: 1fr; } }
+
 /* ---------- toasts ---------- */
 #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
 .toast { background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 9px 12px; font-size: 13px; box-shadow: 0 6px 20px #0006; word-break: break-word; }

@@ -14,13 +14,17 @@ The **API Key** field in the top bar is stored in browser `localStorage` (key `j
 
 | Page | Contents | Source |
 | --- | --- | --- |
-| Overview | Service status, gauges, latency and throughput, slots and queue, all counters | `/health`, `/metrics?format=json`, `/slots` |
+| Overview | Service status, gauges, live throughput charts, latency and throughput, slots and queue, all counters | `/health`, `/metrics?format=json`, `/slots`, `/stats/live` |
 | Chat | Talk to any endpoint with live parameter tuning | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` |
 | Models | Full parameters and lifecycle actions per model, scheduling state, server config | `/config`, `/health`, `/slots`, `/load`, `/unload`, `/sleep`, `/wake`, `/pause` |
 | Tools | Tokenize / detokenize, token counting, raw request sender | `/tokenize`, `/detokenize`, `/v1/messages/count_tokens` |
 | Parameters | Catalog of every request parameter and config field, searchable | `/params` |
 
 The overview and models pages refresh every 3 seconds (the models page has an auto-refresh toggle).
+
+### Live throughput
+
+The two charts at the top of the overview page poll `/stats/live` once per second and plot decode and prefill speed (tok/s) over the last 180 seconds. While a request is generating, the headline value and label switch to **Live** and come from the per-token rate of the active slot; when idle they fall back to the most recent request, labelled **Last request**, together with prompt length, total time and cache hit rate. The series live in process memory and are cleared on restart.
 
 ### Chat
 

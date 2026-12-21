@@ -72,6 +72,24 @@ def test_params_catalog_covers_request_fields():
         assert model["required"] and not model["has_default"]
 
 
+def test_stats_live_reports_recent_throughput():
+    with client() as c:
+        assert c.get("/stats/live").json()["recent"] == []
+        body = {"model": "tiny", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+        c.post("/v1/chat/completions", json=body)
+        live = c.get("/stats/live").json()
+        sample = live["recent"][-1]
+        assert sample["model"] == "tiny" and sample["endpoint"] == "chat"
+        assert {"prompt_tokens", "completion_tokens", "decode_tps", "prefill_tps", "wall_ms"} <= set(sample)
+        assert live["slots"][0]["model"] == "tiny"
+
+
+def test_stats_live_requires_api_key():
+    with client(api_keys=["secret"]) as c:
+        assert c.get("/stats/live").status_code == 401
+        assert c.get("/stats/live", headers={"Authorization": "Bearer secret"}).status_code == 200
+
+
 def test_config_endpoint_redacts_api_keys():
     with client(api_keys=["secret"]) as c:
         assert c.get("/config").status_code == 401

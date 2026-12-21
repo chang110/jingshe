@@ -40,6 +40,32 @@
       </div>
     </div>
     <div class="card">
+      <div class="card-head"><h2>实时吞吐</h2><span class="hint" id="lv-hint">来自 /stats/live</span></div>
+      <div class="live">
+        <div class="live-col">
+          <div class="live-label">解码 <span class="tag" id="lv-decode-tag">上次请求</span></div>
+          <div class="live-value"><span id="lv-decode">0</span><span class="unit">tok/s</span></div>
+          <div class="live-sub" id="lv-decode-sub">—</div>
+        </div>
+        <div class="live-col">
+          <div class="live-label">预填充 <span class="tag" id="lv-prefill-tag">上次请求</span></div>
+          <div class="live-value"><span id="lv-prefill">0</span><span class="unit">tok/s</span></div>
+          <div class="live-sub" id="lv-prefill-sub">—</div>
+        </div>
+      </div>
+      <div class="charts">
+        <div class="chart">
+          <div class="chart-scale" id="lv-decode-scale"></div>
+          <canvas id="lv-decode-chart" height="150"></canvas>
+        </div>
+        <div class="chart">
+          <div class="chart-scale" id="lv-prefill-scale"></div>
+          <canvas id="lv-prefill-chart" height="150"></canvas>
+        </div>
+      </div>
+      <div class="chart-axis"><span id="lv-axis-start"></span><span>现在</span></div>
+    </div>
+    <div class="card">
       <div class="card-head"><h2>延迟与吞吐</h2><span class="hint">来自 /metrics 直方图均值</span></div>
       <div id="ov-histograms" class="table-wrap"></div>
     </div>

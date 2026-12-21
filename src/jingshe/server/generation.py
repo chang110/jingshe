@@ -537,16 +537,18 @@ def finish_reason_for(assembler: OutputAssembler, result: GenerationResult) -> s
     return "stop"
 
 
-def collect(prepared: Prepared, stream) -> Collected:
+def collect(prepared: Prepared, stream, progress=None) -> Collected:
     assembler = OutputAssembler(prepared)
     collected = Collected()
     content: list[str] = []
     reasoning: list[str] = []
     saw_tokens = False
+    emitted = 0
     iterator = iter(stream)
     for event in iterator:
         saw_tokens = True
         for item in assembler.feed(event):
+            emitted += 1
             if isinstance(item, ToolCallOut):
                 collected.calls.append(item.call)
             elif item.channel == "reasoning":
@@ -555,6 +557,8 @@ def collect(prepared: Prepared, stream) -> Collected:
                 content.append(item.text)
                 if prepared.params.logprobs:
                     collected.top_logprob_items.append(item)
+        if progress is not None and emitted:
+            progress(emitted)
         if assembler.stopped:
             _cancel_and_drain(iterator, stream)
             break
@@ -577,13 +581,17 @@ def collect(prepared: Prepared, stream) -> Collected:
     return collected
 
 
-def iter_output(prepared: Prepared, stream) -> Iterator[tuple[Delta | ToolCallOut, Any]]:
+def iter_output(prepared: Prepared, stream, progress=None) -> Iterator[tuple[Delta | ToolCallOut, Any]]:
     """Yield (output item, stream) lazily; final result stays on ``stream.result``."""
     assembler = OutputAssembler(prepared)
     iterator = iter(stream)
+    emitted = 0
     for event in iterator:
         for item in assembler.feed(event):
+            emitted += 1
             yield item, stream
+        if progress is not None and emitted:
+            progress(emitted)
         if assembler.stopped:
             _cancel_and_drain(iterator, stream)
             break
@@ -601,6 +609,15 @@ class RequestObserver:
         self.ticket = ticket
         self.wall_start = wall_start
         self.done = False
+
+    def progress(self, emitted: int) -> None:
+        """Publish live token counts so the console can chart in-flight throughput."""
+        if emitted > self.ticket.completion_tokens:
+            now = time.monotonic()
+            self.ticket.completion_tokens = emitted
+            self.ticket.last_token_at = now
+            if self.ticket.first_token_at is None:
+                self.ticket.first_token_at = now
 
     def finish(self, result: GenerationResult, finish_reason: str, reasoning_tokens: int = 0) -> None:
         if self.done:
@@ -633,6 +650,21 @@ class RequestObserver:
                 m.observe("jingshe_time_per_output_token_seconds", decode_s / (gen_tokens - 1), model_name=alias)
             if gen_tokens > 0:
                 m.observe("jingshe_decode_tokens_per_second", gen_tokens / decode_s, model_name=alias)
+        m.record_recent({
+            "ts": time.time(),
+            "model": alias,
+            "endpoint": self.prepared.endpoint,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": gen_tokens,
+            "cached_tokens": result.cached_tokens,
+            "prefill_ms": result.prefill_ms,
+            "decode_ms": result.decode_ms,
+            "ttft_ms": result.ttft_ms,
+            "wall_ms": wall_s * 1000.0,
+            "finish_reason": finish_reason,
+            "decode_tps": round(gen_tokens / (result.decode_ms / 1000.0), 2) if result.decode_ms > 0 and gen_tokens > 0 else 0.0,
+            "prefill_tps": round(prompt_tokens / (result.prefill_ms / 1000.0), 2) if result.prefill_ms > 0 else 0.0,
+        })
 
     def fail(self, exc: BaseException) -> None:
         if self.done:

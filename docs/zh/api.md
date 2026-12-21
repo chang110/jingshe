@@ -15,6 +15,7 @@
 | `POST /tokenize`、`POST /v1/tokenize` | `{model,text}` → `{tokens:[int]}` |
 | `POST /detokenize`、`POST /v1/detokenize` | `{model,tokens:[int]}` → `{content}`；无 tokenizer 返回 400 |
 | `GET /slots` | 每模型槽位、等待队列及准入/超时/拒绝计数 |
+| `GET /stats/live` | `{now, slots, recent}`；`recent` 是最近完成的请求样本（`?window=` 限制条数，1–1000，默认 600），供界面画实时吞吐曲线 |
 | `GET /status`、`GET /v1/status` | `{object:"status", health, slots}` |
 | `GET /metrics` | 默认 JSON；`?format=prometheus` 或 `Accept: text/plain` 返回 Prometheus 文本 |
 

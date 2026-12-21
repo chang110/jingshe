@@ -6,6 +6,7 @@ import heapq
 import itertools
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +30,19 @@ class Ticket:
     state: str = "new"
     cancel_event: threading.Event = field(default_factory=threading.Event)
     seq: int = 0
+    # Live progress, refreshed while tokens are produced so the console can chart throughput.
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    first_token_at: float | None = None
+    last_token_at: float | None = None
+
+
+def _instant_tps(ticket: Ticket) -> float:
+    """Decode rate of a running request, measured between its first and last emitted token."""
+    first, last = ticket.first_token_at, ticket.last_token_at
+    if ticket.completion_tokens > 1 and first is not None and last is not None and last > first:
+        return round((ticket.completion_tokens - 1) / (last - first), 2)
+    return 0.0
 
 
 class Lease:
@@ -189,8 +203,10 @@ class ModelGate:
                         "state": "generating",
                         "task_id": ticket.request_id,
                         "model": self.model,
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
+                        "prompt_tokens": ticket.prompt_tokens,
+                        "completion_tokens": ticket.completion_tokens,
+                        "elapsed_seconds": round(max(0.0, time.monotonic() - (ticket.started_at or time.monotonic())), 3),
+                        "tokens_per_second": _instant_tps(ticket),
                     })
                 else:
                     slots.append({"id": i, "state": "paused" if self._paused else "idle", "task_id": None, "model": self.model})
@@ -231,11 +247,23 @@ class Metrics:
         "jingshe_decode_tokens_per_second": (1, 2, 5, 10, 20, 50, 100, 250, 500, 1000),
     }
 
+    RECENT_CAPACITY = 256
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
         self._hists: dict[tuple[str, tuple[tuple[str, str], ...]], dict[str, Any]] = {}
+        self._recent: deque[dict] = deque(maxlen=self.RECENT_CAPACITY)
         self.started = time.time()
+
+    def record_recent(self, sample: dict) -> None:
+        """Keep the newest per-request throughput sample for the live console charts."""
+        with self._lock:
+            self._recent.append(sample)
+
+    def recent(self, limit: int = 128) -> list[dict]:
+        with self._lock:
+            return list(self._recent)[-limit:]
 
     def inc(self, name: str, value: float = 1.0, **labels: Any) -> None:
         key = (name, tuple(sorted((k, str(v)) for k, v in labels.items())))

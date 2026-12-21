@@ -258,6 +258,13 @@ def create_app(config: ServiceConfig, engine: Engine | None = None) -> FastAPI:
     def slots() -> dict:
         return app.state.engine.slots()
 
+    @app.get("/stats/live", dependencies=[Depends(authorize)])
+    def stats_live(window: int = 600) -> dict:
+        """Live throughput feed for the console: in-flight rates plus recent finished requests."""
+        engine: Engine = app.state.engine
+        limit = max(1, min(int(window), 1000))
+        return {"now": time.time(), "slots": engine.slots()["data"], "recent": engine.metrics.recent(limit)}
+
     @app.get("/status", dependencies=[Depends(authorize)])
     @app.get("/v1/status", dependencies=[Depends(authorize)])
     def status() -> dict:
@@ -279,7 +286,7 @@ def create_app(config: ServiceConfig, engine: Engine | None = None) -> FastAPI:
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
         try:
-            collected = collect(prepared, stream)
+            collected = collect(prepared, stream, observer.progress)
         except BaseException as exc:
             observer.fail(exc)
             raise
@@ -330,7 +337,7 @@ def create_app(config: ServiceConfig, engine: Engine | None = None) -> FastAPI:
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
         try:
-            collected = collect(prepared, stream)
+            collected = collect(prepared, stream, observer.progress)
         except BaseException as exc:
             observer.fail(exc)
             raise
@@ -387,7 +394,7 @@ def create_app(config: ServiceConfig, engine: Engine | None = None) -> FastAPI:
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )
         try:
-            collected = collect(prepared, stream)
+            collected = collect(prepared, stream, observer.progress)
         except BaseException as exc:
             observer.fail(exc)
             raise
@@ -537,8 +544,10 @@ def _chat_sse(prepared: Prepared, stream, lease, observer: RequestObserver, incl
     try:
         yield _chat_chunk(prepared, completion_id, created, {"role": "assistant", "content": ""}, None)
         tool_index = 0
+        emitted = 0
         for event in iterator:
             for item in assembler.feed(event):
+                emitted += 1
                 if isinstance(item, ToolCallOut):
                     delta = {"tool_calls": [{
                         "index": tool_index,
@@ -553,6 +562,8 @@ def _chat_sse(prepared: Prepared, stream, lease, observer: RequestObserver, incl
                 else:
                     lp = {"content": [_content_logprob(prepared, item)]} if prepared.params.logprobs else None
                     yield _chat_chunk(prepared, completion_id, created, {"content": item.text}, None, lp)
+            if emitted:
+                observer.progress(emitted)
             if assembler.stopped:
                 _drain(iterator, stream)
                 break
@@ -629,8 +640,10 @@ def _completion_sse(prepared: Prepared, stream, lease, observer: RequestObserver
         if prepared.echo:
             yield _completion_chunk(prepared, completion_id, created, prepared.echo, None)
         offset = len(prepared.echo)
+        emitted = 0
         for event in iterator:
             for item in assembler.feed(event):
+                emitted += 1
                 if isinstance(item, ToolCallOut) or item.channel != "content":
                     continue
                 lp = None
@@ -643,6 +656,8 @@ def _completion_sse(prepared: Prepared, stream, lease, observer: RequestObserver
                     }
                     offset += len(item.text)
                 yield _completion_chunk(prepared, completion_id, created, item.text, None, lp)
+            if emitted:
+                observer.progress(emitted)
             if assembler.stopped:
                 _drain(iterator, stream)
                 break
@@ -762,9 +777,13 @@ def _anthropic_sse(prepared: Prepared, stream, lease, observer: RequestObserver)
                 delta = {"type": "text_delta", "text": item.text}
             yield _anthropic_event("content_block_delta", {"type": "content_block_delta", "index": block_index, "delta": delta})
 
+        emitted = 0
         for event in iterator:
             for item in assembler.feed(event):
+                emitted += 1
                 yield from render(item)
+            if emitted:
+                observer.progress(emitted)
             if assembler.stopped:
                 _drain(iterator, stream)
                 break
