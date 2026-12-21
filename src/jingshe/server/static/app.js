@@ -160,14 +160,38 @@
 
   /* ---------- 导航 ---------- */
   function bindNav() {
-    for (const tab of document.querySelectorAll(".tab")) {
+    for (const tab of document.querySelectorAll(".nav-item")) {
       tab.onclick = () => {
-        for (const other of document.querySelectorAll(".tab")) other.classList.toggle("active", other === tab);
+        for (const other of document.querySelectorAll(".nav-item")) other.classList.toggle("active", other === tab);
         state.view = tab.dataset.view;
         for (const view of document.querySelectorAll(".view")) view.classList.toggle("active", view.id === "view-" + state.view);
         refresh();
       };
     }
+    for (const tab of document.querySelectorAll(".subtab")) {
+      tab.onclick = () => {
+        for (const other of document.querySelectorAll(".subtab")) other.classList.toggle("active", other === tab);
+        for (const pane of document.querySelectorAll(".pane")) pane.classList.toggle("active", pane.id === "pane-" + tab.dataset.pane);
+      };
+    }
+  }
+
+  /* ---------- 顶栏模型选择 ---------- */
+  function bindModelPicker() {
+    const select = el("model-select");
+    select.innerHTML = "";
+    for (const name of state.models) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      select.appendChild(option);
+    }
+    select.value = state.currentModel;
+    select.onchange = () => {
+      state.currentModel = select.value;
+      const chatModel = el("chat-model");
+      if (chatModel) chatModel.value = select.value;
+    };
   }
 
   /* ---------- 概览 ---------- */
@@ -232,6 +256,8 @@
     const slotHost = el("ov-slots");
     slotHost.innerHTML = "";
     slotHost.appendChild(table(["模型", "状态", "活跃/上限", "排队", "已准入", "超时", "拒满", "槽位"], slotRows));
+    const totals = slotRows.reduce((acc, row) => [acc[0] + Number(row[2].split("/")[0]), acc[1] + Number(row[2].split("/")[1])], [0, 0]);
+    el("ov-slot-count").textContent = `${totals[0]}/${totals[1]}`;
 
     const allHost = el("ov-all-counters");
     allHost.innerHTML = "";
@@ -318,9 +344,11 @@
       use.textContent = "在对话中使用";
       use.onclick = () => {
         state.currentModel = model.name;
-        const select = el("chat-model");
-        if (select) select.value = model.name;
-        document.querySelector('.tab[data-view="chat"]').click();
+        for (const id of ["chat-model", "model-select"]) {
+          const select = el(id);
+          if (select) select.value = model.name;
+        }
+        document.querySelector('.nav-item[data-view="chat"]').click();
       };
       actions.appendChild(use);
       card.appendChild(actions);
@@ -469,6 +497,7 @@
   /* ---------- 实时吞吐 ---------- */
   const Live = (() => {
     const WINDOW_SECONDS = 180;
+    const CACHE_CELLS = 60;
     const decode = [];
     const prefill = [];
     let lastTs = 0;
@@ -479,7 +508,7 @@
     }
 
     function inFlight(slots) {
-      const out = { decodeTps: 0, tokens: 0, generating: 0, queued: 0, active: 0, limit: 0 };
+      const out = { decodeTps: 0, tokens: 0, generating: 0, queued: 0, active: 0, limit: 0, running: [] };
       for (const group of slots || []) {
         out.active += group.active || 0;
         out.queued += group.queued || 0;
@@ -489,6 +518,7 @@
             out.generating += 1;
             out.decodeTps += slot.tokens_per_second || 0;
             out.tokens += slot.completion_tokens || 0;
+            out.running.push({ slot: slot.id, tokens: slot.completion_tokens || 0, tps: slot.tokens_per_second || 0 });
           }
         }
       }
@@ -513,7 +543,7 @@
       if (!canvas) return 1;
       const dpr = window.devicePixelRatio || 1;
       const width = canvas.clientWidth || 600;
-      const height = 150;
+      const height = canvas.clientHeight || 190;
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       const ctx = canvas.getContext("2d");
@@ -525,7 +555,7 @@
       const start = now - WINDOW_SECONDS;
       const xOf = (t) => ((t - start) / WINDOW_SECONDS) * width;
       const yOf = (v) => height - (Math.min(v, yMax) / yMax) * (height - 6) - 1;
-      ctx.strokeStyle = "#2b3644";
+      ctx.strokeStyle = "#23262b";
       ctx.beginPath();
       ctx.moveTo(0, height - 1);
       ctx.lineTo(width, height - 1);
@@ -536,39 +566,130 @@
       for (const point of series) ctx.lineTo(xOf(point.t), yOf(point.v));
       ctx.lineTo(xOf(series[series.length - 1].t), height - 1);
       ctx.closePath();
-      ctx.fillStyle = "#ffffff14";
+      ctx.fillStyle = "#ff6b3526";
       ctx.fill();
       ctx.beginPath();
       series.forEach((point, i) => (i ? ctx.lineTo(xOf(point.t), yOf(point.v)) : ctx.moveTo(xOf(point.t), yOf(point.v))));
-      ctx.strokeStyle = "#c8d3e0";
+      ctx.strokeStyle = "#ff6b35";
       ctx.lineWidth = 1.2;
       ctx.stroke();
       return yMax;
+    }
+
+    const clock = () => new Date().toTimeString().slice(0, 8);
+    const clock2 = (ts) => new Date((ts || 0) * 1000).toTimeString().slice(0, 8);
+    const hitRate = (sample) => (sample && sample.prompt_tokens ? Math.round(((sample.cached_tokens || 0) / sample.prompt_tokens) * 100) : 0);
+    const fmtTokens = (n) => (n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n));
+    const fmtBig = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(Math.round(n)));
+
+    /* Dark to amber: one cell per recent request, brighter means a higher prompt-cache hit rate. */
+    function heat(pct) {
+      const t = Math.max(0, Math.min(1, pct / 100));
+      return `hsl(${Math.round(18 + t * 24)}, ${Math.round(25 + t * 75)}%, ${Math.round(9 + t * 56)}%)`;
+    }
+
+    function paintCache(recent) {
+      const last = recent.length ? recent[recent.length - 1] : null;
+      el("cv-value").textContent = String(hitRate(last));
+      el("cv-sub").textContent = last
+        ? "上次提示词 " + (last.prompt_tokens || 0).toLocaleString("en-US") + " tok · " + (last.cached_tokens || 0).toLocaleString("en-US") + " tok 命中"
+        : "暂无请求";
+      const grid = el("cv-grid");
+      while (grid.childElementCount < CACHE_CELLS) {
+        const cell = document.createElement("div");
+        cell.className = "cell";
+        grid.appendChild(cell);
+      }
+      const cells = recent.slice(-CACHE_CELLS);
+      const offset = CACHE_CELLS - cells.length;
+      Array.from(grid.children).forEach((cell, i) => {
+        const sample = cells[i - offset];
+        if (sample === undefined) {
+          cell.style.background = "";
+          cell.title = "尚无请求";
+          return;
+        }
+        cell.style.background = heat(hitRate(sample));
+        cell.title = `${clock2(sample.ts)} · 命中 ${hitRate(sample)}%`;
+      });
+    }
+
+    let paintedTable = 0;
+    function paintRequests(recent) {
+      const newest = recent.length ? recent[recent.length - 1].ts || 0 : 0;
+      el("ov-req-count").textContent = String(recent.length);
+      if (newest === paintedTable) return;
+      paintedTable = newest;
+      const rows = recent
+        .slice(-40)
+        .reverse()
+        .map((s) => [
+          clock2(s.ts),
+          "req-" + String(s.id || "").slice(4, 10),
+          s.slot >= 0 ? "s" + s.slot : "—",
+          s.endpoint || "—",
+          ((s.wall_ms || 0) / 1000).toFixed(1) + " s",
+          fmtTokens(s.prompt_tokens || 0),
+          hitRate(s) + "%",
+          ((s.ttft_ms || 0) / 1000).toFixed(1) + " s",
+          String(s.completion_tokens || 0),
+          (s.decode_tps || 0).toFixed(1),
+        ]);
+      const host = el("ov-requests");
+      host.innerHTML = "";
+      host.appendChild(table(["时间", "ID", "槽位", "端点", "时长", "提示词", "缓存", "TTFT", "输出", "速率"], rows));
+    }
+
+    function paintStatus(flight) {
+      el("sb-clock").textContent = clock();
+      const parts = flight.running.map((item) => `s${item.slot} tg=${item.tokens} ${item.tps.toFixed(1)}/t`);
+      const queueText = flight.generating
+        ? `队列 live | ${parts.join(" | ")} | total ${flight.decodeTps.toFixed(1)}/t`
+        : flight.queued
+          ? `队列 ${flight.queued} 等待`
+          : "队列 空";
+      el("sb-queue").textContent = queueText;
+      el("ov-req-note").textContent = queueText;
+      const counters = {};
+      for (const item of (state.metrics && state.metrics.counters) || []) {
+        counters[item.name] = (counters[item.name] || 0) + (item.value || 0);
+      }
+      el("sb-totals").textContent = counters.jingshe_requests_finished_total
+        ? `${fmtBig(counters.jingshe_requests_finished_total)} 个请求 · ${fmtBig(counters.jingshe_prompt_tokens_total || 0)} 提示词 · ${fmtBig(counters.jingshe_generation_tokens_total || 0)} 输出`
+        : "";
     }
 
     function paint(flight, recent) {
       const last = recent.length ? recent[recent.length - 1] : null;
       const live = flight.generating > 0;
       const decodeValue = live ? flight.decodeTps : last ? last.decode_tps || 0 : 0;
-      const prefillValue = live ? 0 : last ? last.prefill_tps || 0 : 0;
-      el("lv-decode").textContent = decodeValue >= 100 ? String(Math.round(decodeValue)) : decodeValue.toFixed(1);
-      el("lv-prefill").textContent = Math.round(prefillValue).toLocaleString("en-US");
+      const prefillValue = live ? null : last ? last.prefill_tps || 0 : null;
+      el("lv-decode").textContent = live
+        ? (decodeValue >= 100 ? String(Math.round(decodeValue)) : decodeValue.toFixed(1))
+        : last ? decodeValue.toFixed(1) : "—";
+      el("lv-prefill").textContent = prefillValue === null ? "—" : Math.round(prefillValue).toLocaleString("en-US");
+      el("lv-decode").parentNode.classList.toggle("idle", !live);
+      el("lv-prefill").parentNode.classList.toggle("idle", !live);
       el("lv-decode-tag").textContent = live ? "实时" : "上次请求";
+      el("lv-decode-tag").className = "tag" + (live ? " live" : "");
       el("lv-prefill-tag").textContent = live ? "实时" : "上次请求";
-      const slotsText = flight.limit + " 个槽位 · " + (live ? "生成中 " + flight.generating : "空闲");
+      el("lv-prefill-tag").className = "tag" + (live ? " live" : "");
+      const slotsText = flight.limit + " 个槽位 · " + (live ? flight.generating + " 个忙" : "空闲");
       el("lv-decode-sub").textContent = live ? slotsText + " · 已生成 " + flight.tokens + " tok" : slotsText;
       if (last) {
-        const cached = last.prompt_tokens ? Math.round(((last.cached_tokens || 0) / last.prompt_tokens) * 100) : 0;
         let sub = "上次提示词 " + (last.prompt_tokens || 0).toLocaleString("en-US") + " tok · 用时 " + ((last.wall_ms || 0) / 1000).toFixed(2) + " s";
+        const cached = hitRate(last);
         if (cached > 0) sub += " · " + cached + "% 已缓存";
         el("lv-prefill-sub").textContent = sub;
       } else {
         el("lv-prefill-sub").textContent = "暂无请求";
       }
-      el("lv-axis-start").textContent = "-" + WINDOW_SECONDS + "s";
       const now = Date.now() / 1000;
       el("lv-decode-scale").textContent = scaleText(draw("lv-decode-chart", decode, now));
       el("lv-prefill-scale").textContent = scaleText(draw("lv-prefill-chart", prefill, now));
+      paintCache(recent);
+      paintRequests(recent);
+      paintStatus(flight);
     }
 
     async function tick() {
@@ -625,13 +746,13 @@
       localStorage.setItem("jingshe.apikey", el("api-key").value.trim());
       refresh();
     };
-    el("ov-refresh").onclick = refresh;
     el("ov-all").onchange = renderOverview;
     try {
       state.catalog = await api("/params");
       state.config = await api("/config");
       state.models = (state.config.models || []).map((model) => model.name);
       state.currentModel = state.models[0] || "";
+      bindModelPicker();
       JSC.init({ catalog: state.catalog, models: state.models, currentModel: state.currentModel });
       initTools();
       initParams();

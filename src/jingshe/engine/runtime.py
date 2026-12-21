@@ -35,6 +35,8 @@ class Ticket:
     completion_tokens: int = 0
     first_token_at: float | None = None
     last_token_at: float | None = None
+    # Index of the execution slot this ticket occupies, -1 while queued or unassigned.
+    slot: int = -1
 
 
 def _instant_tps(ticket: Ticket) -> float:
@@ -102,6 +104,7 @@ class ModelGate:
             return None
         slot = next(i for i in range(self.max_num_seqs) if i not in self._active)
         ticket.state = "running"
+        ticket.slot = slot
         ticket.started_at = time.monotonic()
         self._active[slot] = ticket
         return Lease(self, ticket, slot)

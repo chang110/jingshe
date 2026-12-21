@@ -8,78 +8,79 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand"><span class="logo">静</span>jingshe <em>控制台</em></div>
+  <div class="brand"><span class="logo">静</span>jingshe</div>
+  <label class="model-picker">
+    <select id="model-select" aria-label="当前模型"></select>
+  </label>
+  <nav class="nav" id="nav">
+    <button class="nav-item active" data-view="overview">控制台</button>
+    <button class="nav-item" data-view="models">模型</button>
+    <button class="nav-item" data-view="chat">聊天</button>
+    <button class="nav-item" data-view="tools">工具</button>
+    <button class="nav-item" data-view="params">参数</button>
+  </nav>
   <div class="conn">
-    <label class="field inline">API Key
-      <input id="api-key" type="password" placeholder="留空表示不鉴权" autocomplete="off">
-    </label>
+    <input id="api-key" type="password" placeholder="API Key" autocomplete="off">
     <span id="conn-state" class="pill muted">未连接</span>
     <span id="uptime" class="pill muted"></span>
   </div>
 </header>
 
-<nav class="tabs" id="tabs">
-  <button class="tab active" data-view="overview">概览</button>
-  <button class="tab" data-view="chat">对话</button>
-  <button class="tab" data-view="models">模型</button>
-  <button class="tab" data-view="tools">工具</button>
-  <button class="tab" data-view="params">参数</button>
-</nav>
-
 <main>
-  <!-- 概览 -->
+  <!-- 控制台 -->
   <section class="view active" id="view-overview">
-    <div class="row">
-      <div class="card grow">
-        <div class="card-head"><h2>服务状态</h2><button class="btn sm" id="ov-refresh">刷新</button></div>
-        <div id="ov-health" class="kv-grid"></div>
+    <div class="dash">
+      <div class="metric">
+        <div class="metric-head">解码 <span class="tag" id="lv-decode-tag">上次请求</span></div>
+        <div class="metric-value"><span id="lv-decode">0</span><span class="unit">tok/s</span></div>
+        <div class="metric-sub" id="lv-decode-sub">—</div>
+        <div class="chart tall">
+          <canvas id="lv-decode-chart"></canvas>
+          <span class="chart-scale" id="lv-decode-scale"></span>
+        </div>
       </div>
-      <div class="card">
-        <div class="card-head"><h2>运行指标</h2></div>
+      <div class="metric">
+        <div class="metric-head">预填充 <span class="tag" id="lv-prefill-tag">上次请求</span></div>
+        <div class="metric-value"><span id="lv-prefill">0</span><span class="unit">tok/s</span></div>
+        <div class="metric-sub" id="lv-prefill-sub">—</div>
+        <div class="chart tall">
+          <canvas id="lv-prefill-chart"></canvas>
+          <span class="chart-scale" id="lv-prefill-scale"></span>
+        </div>
+      </div>
+      <div class="metric">
+        <div class="metric-head">缓存 <span class="tag">上次请求</span><span class="metric-note" id="cv-note"></span></div>
+        <div class="metric-value idle"><span id="cv-value">0</span><span class="unit">%</span></div>
+        <div class="metric-sub" id="cv-sub">—</div>
+        <div class="hexgrid" id="cv-grid"></div>
+        <div class="metric-foot" id="cv-foot">每格 1 次请求 · 亮色: 命中率更高</div>
+      </div>
+    </div>
+
+    <div class="card flat">
+      <div class="subtabs" id="ov-tabs">
+        <button class="subtab active" data-pane="requests">请求 <span id="ov-req-count">0</span></button>
+        <button class="subtab" data-pane="stats">统计</button>
+        <button class="subtab" data-pane="slots">槽位 <span id="ov-slot-count">0/0</span></button>
+      </div>
+      <div class="pane active" id="pane-requests">
+        <div class="pane-note" id="ov-req-note">队列 空</div>
+        <div id="ov-requests" class="table-wrap"></div>
+      </div>
+      <div class="pane" id="pane-stats">
         <div id="ov-counters" class="kv-grid"></div>
+        <div id="ov-histograms" class="table-wrap"></div>
+        <label class="field inline sm"><input type="checkbox" id="ov-all"> 显示零值</label>
+        <div id="ov-all-counters" class="table-wrap"></div>
       </div>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>实时吞吐</h2><span class="hint" id="lv-hint">来自 /stats/live</span></div>
-      <div class="live">
-        <div class="live-col">
-          <div class="live-label">解码 <span class="tag" id="lv-decode-tag">上次请求</span></div>
-          <div class="live-value"><span id="lv-decode">0</span><span class="unit">tok/s</span></div>
-          <div class="live-sub" id="lv-decode-sub">—</div>
-        </div>
-        <div class="live-col">
-          <div class="live-label">预填充 <span class="tag" id="lv-prefill-tag">上次请求</span></div>
-          <div class="live-value"><span id="lv-prefill">0</span><span class="unit">tok/s</span></div>
-          <div class="live-sub" id="lv-prefill-sub">—</div>
-        </div>
+      <div class="pane" id="pane-slots">
+        <div id="ov-health" class="kv-grid"></div>
+        <div id="ov-slots" class="table-wrap"></div>
       </div>
-      <div class="charts">
-        <div class="chart">
-          <div class="chart-scale" id="lv-decode-scale"></div>
-          <canvas id="lv-decode-chart" height="150"></canvas>
-        </div>
-        <div class="chart">
-          <div class="chart-scale" id="lv-prefill-scale"></div>
-          <canvas id="lv-prefill-chart" height="150"></canvas>
-        </div>
-      </div>
-      <div class="chart-axis"><span id="lv-axis-start"></span><span>现在</span></div>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>延迟与吞吐</h2><span class="hint">来自 /metrics 直方图均值</span></div>
-      <div id="ov-histograms" class="table-wrap"></div>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>槽位与队列</h2><span class="hint">来自 /slots</span></div>
-      <div id="ov-slots" class="table-wrap"></div>
-    </div>
-    <div class="card">
-      <div class="card-head"><h2>全部计数器</h2><label class="field inline sm"><input type="checkbox" id="ov-all"> 显示零值</label></div>
-      <div id="ov-all-counters" class="table-wrap"></div>
     </div>
   </section>
 
-  <!-- 对话 -->
+  <!-- 聊天 -->
   <section class="view" id="view-chat">
     <div class="chat-layout">
       <div class="chat-main">
@@ -180,7 +181,7 @@
       <div class="card grow">
         <div class="card-head"><h2>token 计数（Anthropic）</h2></div>
         <label class="field inline grow">messages JSON<textarea id="ct-messages" class="code" rows="6" spellcheck="false">[{"role":"user","content":"你好"}]</textarea></label>
-        <label class="field inline grow">system（可选）<input id="ct-system" type="text" class="code"></label>
+        <label class="field inline grow">system（可选）<input id="ct-system" class="code"></label>
         <div class="row end"><button class="btn sm primary" id="ct-send">计数</button></div>
         <pre id="ct-result" class="code pre scroll"></pre>
       </div>
@@ -215,6 +216,13 @@
     </div>
   </section>
 </main>
+
+<footer class="statusbar">
+  <span id="sb-clock" class="sb-clock"></span>
+  <span id="sb-queue" class="sb-queue">队列 空</span>
+  <span class="grow"></span>
+  <span id="sb-totals" class="sb-totals"></span>
+</footer>
 
 <div id="toasts"></div>
 <script src="params.js"></script>

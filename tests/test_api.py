@@ -80,7 +80,8 @@ def test_stats_live_reports_recent_throughput():
         live = c.get("/stats/live").json()
         sample = live["recent"][-1]
         assert sample["model"] == "tiny" and sample["endpoint"] == "chat"
-        assert {"prompt_tokens", "completion_tokens", "decode_tps", "prefill_tps", "wall_ms"} <= set(sample)
+        assert {"id", "slot", "prompt_tokens", "completion_tokens", "decode_tps", "prefill_tps", "wall_ms"} <= set(sample)
+        assert sample["id"].startswith("req-") and sample["slot"] >= 0
         assert live["slots"][0]["model"] == "tiny"
 
 

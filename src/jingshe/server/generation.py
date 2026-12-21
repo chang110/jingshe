@@ -652,6 +652,8 @@ class RequestObserver:
                 m.observe("jingshe_decode_tokens_per_second", gen_tokens / decode_s, model_name=alias)
         m.record_recent({
             "ts": time.time(),
+            "id": self.ticket.request_id,
+            "slot": self.ticket.slot,
             "model": alias,
             "endpoint": self.prepared.endpoint,
             "prompt_tokens": prompt_tokens,

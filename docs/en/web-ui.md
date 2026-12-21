@@ -14,17 +14,28 @@ The **API Key** field in the top bar is stored in browser `localStorage` (key `j
 
 | Page | Contents | Source |
 | --- | --- | --- |
-| Overview | Service status, gauges, live throughput charts, latency and throughput, slots and queue, all counters | `/health`, `/metrics?format=json`, `/slots`, `/stats/live` |
+| Console | Decode / prefill / cache metrics, then request, stats and slots panes, with a status bar for the queue and totals | `/health`, `/metrics?format=json`, `/slots`, `/stats/live` |
 | Chat | Talk to any endpoint with live parameter tuning | `/v1/chat/completions`, `/v1/completions`, `/v1/messages` |
 | Models | Full parameters and lifecycle actions per model, scheduling state, server config | `/config`, `/health`, `/slots`, `/load`, `/unload`, `/sleep`, `/wake`, `/pause` |
 | Tools | Tokenize / detokenize, token counting, raw request sender | `/tokenize`, `/detokenize`, `/v1/messages/count_tokens` |
 | Parameters | Catalog of every request parameter and config field, searchable | `/params` |
 
-The overview and models pages refresh every 3 seconds (the models page has an auto-refresh toggle).
+The model picker on the left of the top bar is the active model and stays in sync with the chat page. The console and models pages refresh every 3 seconds (the models page has an auto-refresh toggle); live metrics refresh every second.
 
-### Live throughput
+### Console
 
-The two charts at the top of the overview page poll `/stats/live` once per second and plot decode and prefill speed (tok/s) over the last 180 seconds. While a request is generating, the headline value and label switch to **Live** and come from the per-token rate of the active slot; when idle they fall back to the most recent request, labelled **Last request**, together with prompt length, total time and cache hit rate. The series live in process memory and are cleared on restart.
+Three metric panels along the top:
+
+- **Decode** and **Prefill**: speed curves (tok/s) over the last 180 seconds. While a request is generating the label reads **Live** and the value comes from the per-token rate of the active slot; when idle they fall back to the most recent request, labelled **Last request**, together with prompt length, total time and cache hit rate. The series live in process memory and are cleared on restart.
+- **Cache**: prompt-cache hit rate of the most recent request. The grid below shows one cell per recent request (up to 60); brighter means a higher hit rate.
+
+Below them, three panes:
+
+- **Requests**: recently finished requests with time, ID, slot, endpoint, duration, prompt tokens, cache hit rate, TTFT, output tokens and decode rate, newest first.
+- **Stats**: cumulative counters, histograms (count / mean / p50 / p95) and the full counter list.
+- **Slots**: service state plus per-model slots, waiting queue and admission counters.
+
+The status bar at the bottom always shows the clock, the current queue (`s<slot> tg=<generated> <rate>/t`) and the totals of finished requests, prompt tokens and output tokens.
 
 ### Chat
 
