@@ -195,7 +195,7 @@ def prepare_chat(engine: Engine, body: ChatCompletionRequest) -> Prepared:
         raise RequestError("response_format json_object/json_schema is not supported")
     model = resolve_model(engine, body.model)
     stops = _validate_windows(body.stop_list())
-    max_tokens = body.max_completion_tokens or body.max_tokens or 256
+    max_tokens = body.max_completion_tokens or body.max_tokens or 1024
     params = _sampling_params(body, max_tokens, stops)
     thinking = _thinking_for_chat(model, body)
     tools, tools_enabled = _openai_tools(body)
@@ -232,7 +232,7 @@ def prepare_completion(engine: Engine, body: CompletionRequest) -> Prepared:
         top_n = max(raw_lp, body.top_logprobs) if raw_lp > 0 else 0
     else:
         top_n = 0
-    params = _sampling_params(body, body.max_tokens or 16, stops, top_n_override=top_n)
+    params = _sampling_params(body, body.max_tokens or 1024, stops, top_n_override=top_n)
     return Prepared(
         alias=body.model,
         model=model,

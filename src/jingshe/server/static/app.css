@@ -212,6 +212,7 @@ td.num, th.num { text-align: right; font-family: var(--mono); }
 .bb .thk > summary { cursor: pointer; font-size: 11px; letter-spacing: .4px; }
 .bb .tools { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line); color: var(--accent-soft); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
 .cm .st { margin: 5px 4px 0; font: 11px/1.3 var(--mono); color: var(--muted); }
+.cm .st.warn { color: var(--accent); }
 .cm .raw { margin-top: 6px; max-width: 100%; }
 .cm .raw > summary { cursor: pointer; font-size: 11px; color: var(--muted); }
 .cm .raw pre { margin: 6px 0 0; max-height: 260px; }

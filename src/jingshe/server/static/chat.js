@@ -101,8 +101,11 @@
           node.appendChild(raw);
         }
         const st = document.createElement("div");
-        st.className = "st";
-        st.textContent = message.pending ? "生成中…" : [message.stats, message.error].filter(Boolean).join(" · ");
+        const note = truncateNote(message);
+        st.className = note ? "st warn" : "st";
+        st.textContent = message.pending
+          ? "生成中…"
+          : [message.stats, note, message.error].filter(Boolean).join(" · ");
         node.appendChild(st);
       }
       box.appendChild(node);
@@ -280,6 +283,7 @@
     if (!pending) return;
     if (spec.id === "chat" && parsed.choices && parsed.choices[0]) {
       const message = parsed.choices[0].message || {};
+      pending.finishReason = parsed.choices[0].finish_reason;
       pending.content = message.content || "";
       pending.reasoning = message.reasoning_content || "";
       pending.toolCalls = (message.tool_calls || []).map((c) => ({
@@ -287,8 +291,10 @@
         arguments: c.function && c.function.arguments,
       }));
     } else if (spec.id === "completion" && parsed.choices && parsed.choices[0]) {
+      pending.finishReason = parsed.choices[0].finish_reason;
       pending.content = parsed.choices[0].text || "";
     } else if (parsed.content) {
+      pending.stopReason = parsed.stop_reason;
       pending.content = parsed.content.filter((b) => b.type === "text").map((b) => b.text).join("");
       pending.reasoning = (parsed.content.find((b) => b.type === "thinking") || {}).thinking || "";
     }
@@ -331,6 +337,12 @@
     return true;
   }
 
+  /* 被 max_tokens 截断时明确标出来，避免看成模型自己停了 */
+  function truncateNote(message) {
+    const reason = message.finishReason || message.stopReason;
+    return reason === "length" || reason === "max_tokens" ? `已达 max_tokens 上限，输出被截断` : "";
+  }
+
   /* 流式结束时，用累计 usage 与墙钟时间补一行气泡下的统计 */
   function showStreamStats(message, started) {
     const secs = (performance.now() - started) / 1000;
@@ -341,9 +353,11 @@
       if (secs > 0) bits.push(`${(out / secs).toFixed(1)} tok/s`);
     }
     if (message.firstTokenAt) bits.push(`TTFT ${Math.round(message.firstTokenAt - started)}ms`);
+    const note = truncateNote(message);
+    if (note) bits.push(note);
     const text = bits.join(" · ") || `${secs.toFixed(2)}s`;
     el("chat-timings").textContent = text;
-    message.stats = text;
+    message.stats = bits.filter((bit) => bit !== note).join(" · ") || `${secs.toFixed(2)}s`;
   }
 
   function showTimings(info, started, message) {
@@ -356,9 +370,11 @@
       if (timing.time_to_first_token_ms) bits.push(`TTFT ${Math.round(timing.time_to_first_token_ms)}ms`);
       if (usage.total_tokens) bits.push(`total ${usage.total_tokens} tok`);
     }
-    const text = bits.join(" · ") || `${((performance.now() - started) / 1000).toFixed(2)}s`;
-    el("chat-timings").textContent = text;
-    if (message) message.stats = text;
+    const fallback = `${((performance.now() - started) / 1000).toFixed(2)}s`;
+    const note = message ? truncateNote(message) : "";
+    if (note) bits.push(note);
+    el("chat-timings").textContent = bits.join(" · ") || fallback;
+    if (message) message.stats = bits.filter((bit) => bit !== note).join(" · ") || fallback;
   }
 
   /* ---------- 初始化 ---------- */

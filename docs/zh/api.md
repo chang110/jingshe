@@ -35,7 +35,7 @@ Chat、Completions、Messages 共用下列字段（默认值 → 范围）：
 
 | 字段 | 默认 → 范围 / 含义 |
 | --- | --- |
-| `max_tokens` | Chat 256、Completions 16、Messages 1024；`1..1000000`。Chat 的 `max_completion_tokens` 优先于 `max_tokens` |
+| `max_tokens` | Chat、Completions、Messages 缺省均为 1024；`1..1000000`。Chat 的 `max_completion_tokens` 优先于 `max_tokens`。实际还受剩余上下文限制，用满时报 `finish_reason="length"`（控制台会在气泡下标出截断） |
 | `temperature` | `0.7`，`0..5`；`0` 为贪心，仍应用 bias 与惩罚 |
 | `top_p` | `1.0`，`0..1`；`0` 或 `1` 关闭核截断 |
 | `top_k` | `0`（关闭），`0..1000000`；`0` 取全部有限 logits |

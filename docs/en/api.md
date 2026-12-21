@@ -35,7 +35,7 @@ All generation APIs share these fields (default → range/meaning):
 
 | Field | Default → range / meaning |
 | --- | --- |
-| `max_tokens` | Chat 256, Completions 16, Messages 1024; `1..1000000`. Chat's `max_completion_tokens` takes precedence |
+| `max_tokens` | Defaults to 1024 for Chat, Completions and Messages; `1..1000000`. Chat's `max_completion_tokens` takes precedence. Remaining context still bounds it, and exhausting it reports `finish_reason="length"` (the console flags the truncation under the bubble) |
 | `temperature` | `0.7`, `0..5`; `0` is greedy and still applies bias and penalties |
 | `top_p` | `1.0`, `0..1`; `0` or `1` disables nucleus truncation |
 | `top_k` | `0` off, `0..1000000`; `0` keeps every finite logit |
